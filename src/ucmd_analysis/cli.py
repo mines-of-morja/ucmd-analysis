@@ -3,6 +3,7 @@
     ucmd-analyze transport TRAJ.h5 --temperature-K 293.15 --cation Li --anion PF6 [--skip-ps 0]
     ucmd-analyze onsager-gk TRAJ.h5 --temperature-K 293.15 --plateau-ps 1 2 --max-lag-ps 3
     ucmd-analyze tdf TRAJ.h5 --k-max-per-nm 4 [--form matrix|scalar|coulomb]
+    ucmd-analyze stefan-maxwell TRAJ.h5 --temperature-K 298.15 [--skip-ps 500]
     ucmd-analyze diffusion TRAJ.h5 --temperature-K 298.15 [--species water] [--viscosity-mPa-s 0.77]
     ucmd-analyze rdf TRAJ.h5 --a Li:Li --b EC:O:1 [--r-max-nm 1.0] [--skip-ps 0]
     ucmd-analyze density TRAJ.h5 [--skip-ps 0]
@@ -27,6 +28,7 @@ from .dielectric import dielectric
 from .green_kubo import onsager_green_kubo
 from .hvap import hvap, potential_series
 from .io import read_h5md
+from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
 from .thermodynamic_factor import thermodynamic_factor
 from .transport import FitWindow, diffusion, transport
@@ -58,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
     sub = ap.add_subparsers(dest="command", required=True)
     t = sub.add_parser("transport")
+    sm = sub.add_parser("stefan-maxwell", help="Onsager matrix of all species, Stefan–Maxwell Đ_ij")
     df = sub.add_parser("diffusion", help="self-diffusion of neutral species, e.g. pure water")
     r = sub.add_parser("rdf")
     d = sub.add_parser("density")
@@ -74,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     vi.add_argument("--skip-ps", type=float, default=0.0)
     vi.add_argument("--max-lag-ps", type=float, default=5.0)
     vi.add_argument("--blocks", type=int, default=5)
-    for p in (t, df, r, d, cl, sh, rs, di, gk, td):
+    for p in (t, df, r, d, cl, sh, rs, di, gk, td, sm):
         p.add_argument("trajectory")
         p.add_argument("--skip-ps", type=float, default=0.0)
     t.add_argument("--temperature-K", type=float, required=True)
@@ -105,6 +108,16 @@ def main(argv: list[str] | None = None) -> int:
     gk.add_argument("--blocks", type=int, default=5)
     gk.add_argument("--fit", type=float, nargs=2, default=(0.1, 0.5), help="Einstein fit window")
     gk.add_argument("--charges", choices=["formal", "scaled"], default="formal")
+    sm.add_argument("--temperature-K", type=float, required=True)
+    sm.add_argument("--blocks", type=int, default=5)
+    sm.add_argument(
+        "--merge",
+        action="append",
+        metavar="NAME=A,B,...",
+        default=[],
+        help="one pseudo-species of those species, e.g. solvent=EC,DMC,EMC,VC",
+    )
+    sm.add_argument("--fit", type=float, nargs=2, default=(0.1, 0.5))
     df.add_argument("--temperature-K", type=float, required=True)
     df.add_argument("--species", help="comma-separated molecule types (default: all)")
     df.add_argument("--blocks", type=int, default=5)
@@ -172,6 +185,11 @@ def main(argv: list[str] | None = None) -> int:
             nu_e_cm3_per_mol=args.nu_e_cm3_per_mol,
             nu_e_err_cm3_per_mol=args.nu_e_err_cm3_per_mol,
         )  # fmt: skip
+    elif args.command == "stefan-maxwell":
+        merge = {k: v.split(",") for k, v in (m.split("=", 1) for m in args.merge)}
+        out = stefan_maxwell(traj, args.temperature_K, merge=merge, n_blocks=args.blocks,
+                             window=FitWindow(*args.fit))  # fmt: skip
+        out.update({"trajectory": args.trajectory, "skip_ps": args.skip_ps})
     elif args.command == "onsager-gk":
         out = onsager_green_kubo(
             traj, args.temperature_K, args.cation, args.anion, plateau_ps=tuple(args.plateau_ps),
