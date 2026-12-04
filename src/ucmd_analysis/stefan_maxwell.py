@@ -92,7 +92,12 @@ def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str]
     `merge` = {"solvent": ["EC", "DMC", ...]} replaces those species by one pseudo-species (the
     usual pseudo-ternary Li⁺/PF6⁻/solvent): its number density is the sum, its mass the number
     average M̄, and its collective displacement Σ_i (M_i/M̄) Σ_a Δr_a, so that M̄ J_0 = Σ M_i J_i
-    keeps Σ M_i L_ij = 0 exact. The six-species values are mostly noise at tens of ns."""
+    keeps Σ M_i L_ij = 0 exact. The six-species values are mostly noise at tens of ns.
+
+    Đ_ij passes through a pole where the friction K_ij ∝ 1/Đ_ij changes sign, so a block or
+    replica average of Đ is not meaningful for a weakly coupled pair (Li⁺–PF6⁻ here: a change of
+    L₊₋ by its own noise moves Đ₊₋ from +7e-10 through ±∞ to −1e-10 m²/s). `inv_D_SM_*_s_per_m2`
+    = 1/Đ_ij is the well-behaved quantity: average that, and read Đ from its mean."""
     window = window or FitWindow()
     dt = np.diff(traj.times_ps)
     if len(dt) == 0 or not np.allclose(dt, dt[0], rtol=1e-6):
@@ -142,6 +147,9 @@ def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str]
                 results.setdefault(f"L_{names[i]}_{names[j]}", []).append(lproj[i, j])
                 if i != j:
                     results.setdefault(f"D_SM_{names[i]}_{names[j]}_m2_per_s", []).append(dsm[i, j])
+                    results.setdefault(f"inv_D_SM_{names[i]}_{names[j]}_s_per_m2", []).append(
+                        1.0 / dsm[i, j]
+                    )
     out = {k: dict(zip(("mean", "sem"), mean_sem(v), strict=True)) for k, v in results.items()}
     out["_meta"] = {
         "temperature_K": temperature_K,
