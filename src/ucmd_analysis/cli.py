@@ -1,6 +1,7 @@
 """`ucmd-analyze`: transport, structure and density of a spec H5MD trajectory (JSON output).
 
     ucmd-analyze transport TRAJ.h5 --temperature-K 293.15 --cation Li --anion PF6 [--skip-ps 0]
+                      [--tdf 1.8]
     ucmd-analyze onsager-gk TRAJ.h5 --temperature-K 293.15 --plateau-ps 1 2 --max-lag-ps 3
     ucmd-analyze tdf TRAJ.h5 --k-max-per-nm 4 [--form matrix|scalar|coulomb]
     ucmd-analyze stefan-maxwell TRAJ.h5 --temperature-K 298.15 [--skip-ps 500]
@@ -28,6 +29,7 @@ from .dielectric import dielectric
 from .green_kubo import onsager_green_kubo
 from .hvap import hvap, potential_series
 from .io import read_h5md
+from .salt_diffusion import salt_diffusion_from_transport
 from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
 from .thermodynamic_factor import thermodynamic_factor
@@ -93,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
                         "(record its source)")  # fmt: skip
     t.add_argument("--nu-e-err-cm3-per-mol", type=float, default=None,
                    help="its error; needs --nu-e-cm3-per-mol")  # fmt: skip
+    t.add_argument("--tdf", type=float, default=None,
+                   help="thermodynamic factor 1 + dln f±/dln c (molarity basis, TDF_newman of "
+                        "`ucmd-analyze tdf`): adds the salt diffusion coefficient D±")  # fmt: skip
     td.add_argument("--cation", default="Li")
     td.add_argument("--anion", default="PF6")
     td.add_argument("--k-max-per-nm", type=float, required=True,
@@ -184,7 +189,11 @@ def main(argv: list[str] | None = None) -> int:
             viscosity_Pa_s=None if args.viscosity_mPa_s is None else args.viscosity_mPa_s * 1e-3,
             nu_e_cm3_per_mol=args.nu_e_cm3_per_mol,
             nu_e_err_cm3_per_mol=args.nu_e_err_cm3_per_mol,
+            keep_blocks=args.tdf is not None,
         )  # fmt: skip
+        if args.tdf is not None:
+            out["salt_diffusion"] = salt_diffusion_from_transport(out, args.tdf)
+            del out["_blocks"]
     elif args.command == "stefan-maxwell":
         merge = {k: v.split(",") for k, v in (m.split("=", 1) for m in args.merge)}
         out = stefan_maxwell(traj, args.temperature_K, merge=merge, n_blocks=args.blocks,
