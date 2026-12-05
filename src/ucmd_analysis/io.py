@@ -7,6 +7,7 @@ no other file. Positions are unwrapped and molecules whole.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -119,29 +120,71 @@ def read_h5md(path: Path | str, *, start: int = 0, stop: int | None = None,
     import h5py
 
     with h5py.File(path, "r") as fh:
-        doc = json.loads(_text(fh["parameters/ucmd/system_json"][()]))
-        pos = fh["particles/all/position"]
-        sel = slice(start, stop, stride)
-        steps = np.asarray(pos["step"][sel])
-        positions = np.asarray(pos["value"][sel], dtype=np.float64)
-        vel = _velocities(fh, path, sel, steps) if velocities else None
-        box_g = fh["particles/all/box/edges"]
-        box_steps = np.asarray(box_g["step"][()])
-        boxes = np.asarray(box_g["value"][()], dtype=np.float64)
-        idx = np.searchsorted(box_steps, steps)
-        params = fh["parameters/ucmd"]
-        prov = {k: _text(v) for k, v in params.attrs.items()}
-        if "backend" in params:
-            prov["backend"] = {k: _text(v) for k, v in params["backend"].attrs.items()}
-        return Trajectory(
-            system_from_json(doc),
-            steps,
-            np.asarray(pos["time"][sel], dtype=np.float64),
-            positions,
-            boxes[np.clip(idx, 0, len(boxes) - 1)],
-            prov,
-            vel,
-        )
+        system, prov, box_steps, boxes = _static(fh)
+        return _frames(fh, path, system, prov, box_steps, boxes,
+                       slice(start, stop, stride), velocities)  # fmt: skip
+
+
+def read_h5md_chunks(
+    path: Path | str, *, chunk_frames: int, start: int = 0, stop: int | None = None,
+    stride: int = 1, velocities: bool = False,
+) -> Iterator[Trajectory]:  # fmt: skip
+    """read_h5md as a generator (A8 §4, A9 §8): yields Trajectory objects of at most
+    `chunk_frames` frames each, covering [start:stop:stride] consecutively, with the same
+    semantics as read_h5md (dtype, units, errors, provenance) and one shared System. The file is
+    opened once and stays open for the iteration, so the whole trajectory is never in memory."""
+    if chunk_frames < 1:
+        raise ValueError(f"chunk_frames must be ≥ 1, got {chunk_frames}")
+    return _chunks(path, chunk_frames, start, stop, stride, velocities)
+
+
+def _chunks(path: Path | str, chunk_frames: int, start: int, stop: int | None, stride: int,
+            velocities: bool) -> Iterator[Trajectory]:  # fmt: skip
+    import h5py
+
+    with h5py.File(path, "r") as fh:
+        system, prov, box_steps, boxes = _static(fh)
+        n_stored = fh["particles/all/position/step"].shape[0]
+        first, last, step = slice(start, stop, stride).indices(n_stored)
+        if step < 1:
+            raise ValueError(f"stride must be ≥ 1, got {stride}")
+        n_sel = len(range(first, last, step))
+        for offset in range(0, n_sel, chunk_frames):
+            hi = first + min(offset + chunk_frames, n_sel) * step
+            sel = slice(first + offset * step, hi, step)
+            yield _frames(fh, path, system, prov, box_steps, boxes, sel, velocities)
+
+
+def _static(fh) -> tuple[System, dict, np.ndarray, np.ndarray]:
+    """The per-file data every slice shares: system, provenance and the box trajectory."""
+    doc = json.loads(_text(fh["parameters/ucmd/system_json"][()]))
+    box_g = fh["particles/all/box/edges"]
+    box_steps = np.asarray(box_g["step"][()])
+    boxes = np.asarray(box_g["value"][()], dtype=np.float64)
+    params = fh["parameters/ucmd"]
+    prov = {k: _text(v) for k, v in params.attrs.items()}
+    if "backend" in params:
+        prov["backend"] = {k: _text(v) for k, v in params["backend"].attrs.items()}
+    return system_from_json(doc), prov, box_steps, boxes
+
+
+def _frames(fh, path: Path | str, system: System, prov: dict, box_steps: np.ndarray,
+            boxes: np.ndarray, sel: slice, velocities: bool) -> Trajectory:  # fmt: skip
+    """One frame range of an open H5MD file, exactly read_h5md's per-slice work."""
+    pos = fh["particles/all/position"]
+    steps = np.asarray(pos["step"][sel])
+    positions = np.asarray(pos["value"][sel], dtype=np.float64)
+    vel = _velocities(fh, path, sel, steps) if velocities else None
+    idx = np.searchsorted(box_steps, steps)
+    return Trajectory(
+        system,
+        steps,
+        np.asarray(pos["time"][sel], dtype=np.float64),
+        positions,
+        boxes[np.clip(idx, 0, len(boxes) - 1)],
+        prov,
+        vel,
+    )
 
 
 def _velocities(fh, path, sel: slice, steps: np.ndarray) -> np.ndarray:
