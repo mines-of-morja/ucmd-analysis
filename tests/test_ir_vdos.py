@@ -50,8 +50,8 @@ def test_vdos_line_position_and_degrees_of_freedom():
 
 
 def test_ir_line_position_and_sigma_area():
-    """A9.2: one charged 1-D oscillator at 1700 cm⁻¹; line ±1 cm⁻¹ and the σ area follows
-    2c∫S_J dν̃ = C_J(0) = q²A²/2 within 2 %."""
+    """A9.1 (IR part): one charged 1-D oscillator at 1700 cm⁻¹; line ±1 cm⁻¹ and the σ area
+    follows 2c∫S_J dν̃ = C_J(0) = q²A²/2 within 2 %."""
     q, amp, nu0 = 0.8, 0.4, 1700.0  # e, nm/ps, cm⁻¹
     t = np.arange(25000) * DT
     omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
@@ -67,6 +67,87 @@ def test_ir_line_position_and_sigma_area():
     expected = (c_j0_si / (2 * c.SPEED_OF_LIGHT_CM_PER_PS) * c.PS_IN_S
                 / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
     assert np.trapezoid(sigma, nu) == pytest.approx(expected, rel=0.02)
+
+
+def test_ir_three_normal_modes_of_a_bent_triatomic():
+    """A9.2: bent harmonic triatomic (water-like masses 16/1/1 amu, charges −0.8/+0.4/+0.4 e,
+    harmonic bonds and angle); the IR lines land on the mass-weighted-Hessian normal modes
+    (centroid in a ±60 cm⁻¹ window within ±2 cm⁻¹) and the relative band areas match the
+    harmonic fixed-charge expectation within 10 %: for mode k the current amplitude is
+    J_k = Σ_a q_a (A_k ω_k e_{k,a}/√m_a), so the area of band k is
+    ∝ ⟨J_k²⟩ = |Σ_a q_a e_{k,a}/√m_a|² A_k² ω_k²/2.
+
+    The velocities are the analytic superposition x(t) = x₀ + Σ_k A_k (e_k/√m)·cos(ω_k t + φ_k),
+    v analytic, so no integrator shifts the lines (design A9 §9). The lower-frequency set
+    ~600/1000/1400 cm⁻¹ is chosen so the three ±60 cm⁻¹ windows are disjoint — two inequivalent
+    bond constants split the otherwise near-degenerate stretch pair. Amplitudes A_k equal in
+    mass-weighted units (nm·√amu), random seeded phases.
+    """
+    masses = np.array([16.0, 1.0, 1.0])
+    charges = np.array([-0.8, 0.4, 0.4])
+    r0, theta0 = 0.1, np.radians(104.5)  # nm, rad
+    half = theta0 / 2
+    x0 = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [r0 * np.cos(half), r0 * np.sin(half), 0.0],
+            [r0 * np.cos(half), -r0 * np.sin(half), 0.0],
+        ]
+    )
+    k_b1, k_b2, k_ang = 33400.0, 65400.0, 60.0  # kJ/mol/nm², kJ/mol/rad²
+
+    def potential(x: np.ndarray) -> float:
+        b1, b2 = x[1] - x[0], x[2] - x[0]
+        d1, d2 = np.linalg.norm(b1), np.linalg.norm(b2)
+        theta = np.arccos(np.dot(b1, b2) / (d1 * d2))
+        return (0.5 * k_b1 * (d1 - r0)**2 + 0.5 * k_b2 * (d2 - r0)**2
+                + 0.5 * k_ang * (theta - theta0)**2)  # fmt: skip
+
+    def hessian_at(x_flat: np.ndarray, h: float = 1e-6) -> np.ndarray:
+        """Mass-unweighted Hessian by central second differences of the analytic potential."""
+        hes = np.zeros((9, 9))
+        for i in range(9):
+            for j in range(9):
+                ei, ej = np.eye(9)[i], np.eye(9)[j]
+                hes[i, j] = (potential((x_flat + h * ei + h * ej).reshape(3, 3))
+                             - potential((x_flat + h * ei - h * ej).reshape(3, 3))
+                             - potential((x_flat - h * ei + h * ej).reshape(3, 3))
+                             + potential((x_flat - h * ei - h * ej).reshape(3, 3))
+                             ) / (4 * h**2)  # fmt: skip
+        return hes
+
+    sqrt_mw = np.sqrt(np.repeat(masses, 3))
+    eigenvalues, modes = np.linalg.eigh(hessian_at(x0.ravel()) / np.outer(sqrt_mw, sqrt_mw))
+    eigenvalues, modes = eigenvalues[6:], modes[:, 6:]  # drop the 6 zero modes
+    # eigenvalues (kJ/mol)/(nm²·amu) -> omega in rad/ps -> wavenumber in cm⁻¹
+    amu_kg = c.AMU_IN_G * 1e-3
+    omega = np.sqrt(eigenvalues * c.KJMOL_IN_J / (c.NM_IN_M**2 * amu_kg)) * c.PS_IN_S
+    nu_hess = omega / (2 * np.pi * c.SPEED_OF_LIGHT_CM_PER_PS)
+    assert np.all(np.diff(nu_hess) > 120.0)  # the ±60 cm⁻¹ windows are disjoint
+
+    rng = np.random.default_rng(3)
+    amps = np.full(3, 0.002)  # nm·√amu, equal in mass-weighted units
+    phases = rng.uniform(0, 2 * np.pi, 3)
+    t = np.arange(25000) * DT
+    disp = modes.T.reshape(3, 3, 3) / np.sqrt(masses)[None, :, None]  # (mode, atom, xyz)
+    v = np.zeros((len(t), 3, 3))
+    for k in range(3):
+        v += (-amps[k] * omega[k]
+              * np.sin(omega[k] * t[:, None, None] + phases[k]) * disp[k][None])  # fmt: skip
+
+    res = ir_from_velocities(v, charges, DT, T, V_NM3, max_lag_ps=5.0, n_blocks=5)
+    nu = res["wavenumber_cm"]
+    sigma = res["classical"]["full"]["sigma_S_per_m"]["mean"]
+    dip = np.array([np.sum(charges[:, None] * modes[:, k].reshape(3, 3)
+                           / np.sqrt(masses)[:, None], axis=0) for k in range(3)])  # fmt: skip
+    expected = np.linalg.norm(dip, axis=1) ** 2 * amps**2 * omega**2 / 2  # ∝ ⟨J_k²⟩
+    areas = np.zeros(3)
+    for k in range(3):
+        lo, hi = nu_hess[k] - 60.0, nu_hess[k] + 60.0
+        assert _centroid(nu, sigma, lo, hi) == pytest.approx(nu_hess[k], abs=2.0)
+        w = (nu > lo) & (nu < hi)
+        areas[k] = np.trapezoid(sigma[w], nu[w])
+    assert areas / areas.max() == pytest.approx(expected / expected.max(), rel=0.10)
 
 
 def test_self_plus_cross_equals_full_per_block():
