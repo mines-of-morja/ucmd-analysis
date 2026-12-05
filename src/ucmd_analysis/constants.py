@@ -24,6 +24,7 @@ BAR_IN_PA: Final = 1e5
 KJMOL_IN_J: Final = 1e3 / AVOGADRO_PER_MOL  # 1 kJ/mol per particle, in J
 CM_IN_M: Final = 1e-2
 SPEED_OF_LIGHT_CM_PER_PS: Final = SPEED_OF_LIGHT_M_PER_S / CM_IN_M * PS_IN_S  # ν̃ = f / c
+BOHR_IN_NM: Final = 0.0529177210903  # CODATA 2018 bohr radius, nm (Raman model files, A10)
 BOLTZMANN_KJMOL_PER_K: Final = BOLTZMANN_J_PER_K / KJMOL_IN_J
 GAS_CONSTANT_KJ_PER_MOL_K: Final = BOLTZMANN_KJMOL_PER_K
 # ε₀ in spec units, e² / (kJ mol⁻¹ nm): 1/(4πε₀) ≈ 138.935 kJ mol⁻¹ nm e⁻²
