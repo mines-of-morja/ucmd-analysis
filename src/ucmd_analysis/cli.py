@@ -10,6 +10,7 @@
     ucmd-analyze clusters TRAJ.h5 --cation Li:Li --anion PF6:P [--r-cut-nm auto]
     ucmd-analyze shell TRAJ.h5 --a Li:Li --b EC:O:1 --b EMC:O:1 --b PF6:P [--r-cut-nm auto ...]
     ucmd-analyze residence TRAJ.h5 --a Li:Li --b EC:O:1 [--r-cut-nm auto] [--tstar-ps 0]
+    ucmd-analyze spectra TRAJ.h5 --temperature-K 298.15 [--vdos-group EC:O:1] [--out-prefix P]
 
 Atom groups are MOLECULE:ELEMENT[:BONDS], e.g. EC:O:1 for the carbonyl oxygens of EC.
 """
@@ -28,6 +29,7 @@ from .dielectric import dielectric
 from .green_kubo import onsager_green_kubo
 from .hvap import hvap, potential_series
 from .io import read_h5md
+from .ir_vdos import spectra_from_h5md, write_tables
 from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
 from .thermodynamic_factor import thermodynamic_factor
@@ -77,6 +79,20 @@ def main(argv: list[str] | None = None) -> int:
     vi.add_argument("--skip-ps", type=float, default=0.0)
     vi.add_argument("--max-lag-ps", type=float, default=5.0)
     vi.add_argument("--blocks", type=int, default=5)
+    spc = sub.add_parser("spectra", help="VDOS and IR spectrum from H5MD velocities (A9)")
+    spc.add_argument("trajectory")
+    spc.add_argument("--temperature-K", type=float, required=True)
+    spc.add_argument("--vdos-group", action="append", default=None, metavar="G",
+                     help="species name or MOLECULE:ELEMENT[:BONDS]; repeatable "
+                          "(default: 'all' plus one per species)")  # fmt: skip
+    spc.add_argument("--neutral-only", action="store_true",
+                     help="restrict the IR current to neutral molecule types")  # fmt: skip
+    spc.add_argument("--window", choices=["hann", "none"], default="hann")
+    spc.add_argument("--n-blocks", type=int, default=5)
+    spc.add_argument("--max-lag-ps", type=float, default=None,
+                     help="default: half the block length")  # fmt: skip
+    spc.add_argument("--chunk-frames", type=int, default=5000)
+    spc.add_argument("--out-prefix", help="writes <prefix>-ir.tsv and <prefix>-vdos.tsv")
     for p in (t, df, r, d, cl, sh, rs, di, gk, td, sm):
         p.add_argument("trajectory")
         p.add_argument("--skip-ps", type=float, default=0.0)
@@ -169,6 +185,22 @@ def main(argv: list[str] | None = None) -> int:
                    potential_series(args.gas, args.skip_ps), args.temperature_K,
                    n_blocks=args.blocks)  # fmt: skip
         out.update({"liquid": args.liquid, "gas": args.gas, "skip_ps": args.skip_ps})
+        json.dump(out, sys.stdout, indent=1)
+        print()
+        return 0
+    if args.command == "spectra":
+        result = spectra_from_h5md(args.trajectory, args.temperature_K,
+                                   vdos_groups=args.vdos_group, neutral_only=args.neutral_only,
+                                   max_lag_ps=args.max_lag_ps, n_blocks=args.n_blocks,
+                                   window=args.window, chunk_frames=args.chunk_frames)  # fmt: skip
+        out = {
+            "meta": result["meta"],
+            "ir_series": ["full", *(f"self:{n}" for n in result["meta"]["ir_species"]), "cross"],
+            "vdos_groups": list(result["vdos"]),
+            "notes": result["ir"]["notes"],
+        }
+        if args.out_prefix:
+            out["tables"] = [str(p) for p in write_tables(args.out_prefix, result)]
         json.dump(out, sys.stdout, indent=1)
         print()
         return 0

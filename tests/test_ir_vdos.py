@@ -1,0 +1,263 @@
+"""VDOS and IR from velocities (A9 core; tests A9.1–A9.3 and the units test of the design).
+
+Known answers: independent harmonic oscillators with analytic thermal velocities give one line
+at their frequency; the VDOS area is the degrees-of-freedom count 3·n_atoms, and the IR/σ area
+follows from the core's sum rule 2c∫S_J dν̃ = C_J(0) = q²⟨v²⟩.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ucmd_analysis import constants as c
+from ucmd_analysis.cli import main as cli_main
+from ucmd_analysis.ir_vdos import ir_from_velocities, spectra_from_h5md, vdos_from_velocities
+from ucmd_analysis.spectra import autocorrelation, cosine_spectrum, harmonic_correction
+
+DT, T, V_NM3 = 0.002, 298.15, 42.0  # ps, K, nm³
+KT = c.BOLTZMANN_J_PER_K * T / c.KJMOL_IN_J  # amu·nm²/ps²
+
+
+def _thermal_oscillators(nu0_cm: float, masses: np.ndarray, n: int,
+                         seed: int) -> np.ndarray:  # fmt: skip
+    """(n, atoms, 3) velocities: v = A cos(ω₀t + φ) per component, A²/2 = k_B T / m."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(n) * DT
+    omega = 2 * np.pi * nu0_cm * c.SPEED_OF_LIGHT_CM_PER_PS  # rad/ps
+    amp = np.sqrt(2 * KT / masses)[:, None]  # (atoms, 1), same for all 3 components
+    phase = rng.uniform(0, 2 * np.pi, (len(masses), 3))
+    return amp[None] * np.cos(omega * t[:, None, None] + phase[None, :, :])
+
+
+def _centroid(nu: np.ndarray, s: np.ndarray, lo: float, hi: float) -> float:
+    w = (nu > lo) & (nu < hi)
+    return float(np.sum(nu[w] * s[w]) / np.sum(s[w]))
+
+
+def test_vdos_line_position_and_degrees_of_freedom():
+    """A9.1: oscillators at 1000 cm⁻¹; line ±1 cm⁻¹ and ∫g dν̃ = 3·n_atoms within 2 %."""
+    masses = np.array([12.0, 1.0, 16.0, 14.0, 12.0, 1.0, 16.0, 35.0])
+    v = _thermal_oscillators(1000.0, masses, 25000, seed=1)
+    res = vdos_from_velocities(v, masses, DT, T, max_lag_ps=5.0, n_blocks=5)
+    nu, g = res["wavenumber_cm"], res["vdos_per_cm"]["mean"]
+    assert _centroid(nu, g, 900.0, 1100.0) == pytest.approx(1000.0, abs=1.0)
+    assert np.trapezoid(g, nu) == pytest.approx(3 * len(masses), rel=0.02)
+    assert res["blocks"].shape == (5, len(nu))
+
+
+def test_ir_line_position_and_sigma_area():
+    """A9.2: one charged 1-D oscillator at 1700 cm⁻¹; line ±1 cm⁻¹ and the σ area follows
+    2c∫S_J dν̃ = C_J(0) = q²A²/2 within 2 %."""
+    q, amp, nu0 = 0.8, 0.4, 1700.0  # e, nm/ps, cm⁻¹
+    t = np.arange(25000) * DT
+    omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
+    v = np.zeros((len(t), 1, 3))
+    v[:, 0, 0] = amp * np.cos(omega * t + 0.7)
+    res = ir_from_velocities(v, [q], DT, T, V_NM3, max_lag_ps=5.0, n_blocks=5)
+    nu = res["wavenumber_cm"]
+    sigma = res["classical"]["full"]["sigma_S_per_m"]["mean"]
+    assert _centroid(nu, sigma, 1600.0, 1800.0) == pytest.approx(nu0, abs=1.0)
+    # ∫σ dν̃ = β_SI/(6V_SI)·∫S_J^SI dν̃, with ∫S_J^SI dν̃ = C_J(0)_SI/(2c) and C_J(0) = q²A²/2
+    j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S
+    c_j0_si = (q * amp * j_si) ** 2 / 2  # C(0) of J in (C·m/s)²
+    expected = (c_j0_si / (2 * c.SPEED_OF_LIGHT_CM_PER_PS) * c.PS_IN_S
+                / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
+    assert np.trapezoid(sigma, nu) == pytest.approx(expected, rel=0.02)
+
+
+def test_self_plus_cross_equals_full_per_block():
+    """A9.3: the species self spectra and the cross term sum to the full spectrum, exactly."""
+    rng = np.random.default_rng(7)
+    v = rng.normal(0, 0.3, (6000, 6, 3))
+    q = np.array([1.0, -0.5, -0.5, 0.2, 0.3, -0.5])
+    species = {"cat": np.array([0]), "sol": np.array([1, 2, 3, 4]), "an": np.array([5])}
+    res = ir_from_velocities(v, q, DT, T, V_NM3, species_atoms=species,
+                             max_lag_ps=2.0, n_blocks=3)  # fmt: skip
+    sigma = res["blocks"]["sigma_S_per_m"]
+    rebuilt = sigma["cross"] + sum(sigma[name] for name in species)
+    assert rebuilt == pytest.approx(sigma["full"], rel=1e-12, abs=1e-30)
+
+
+def test_sigma_units_by_hand():
+    """Units: σ for a known S_J, converted with constants only (no module factor reused)."""
+    q, amp, nu0 = 1.0, 0.25, 500.0
+    t = np.arange(12000) * DT
+    omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
+    v = np.zeros((len(t), 1, 3))
+    v[:, 0, 0] = amp * np.cos(omega * t)
+    res = ir_from_velocities(v, [q], DT, T, V_NM3, max_lag_ps=4.0, n_blocks=2,
+                             window="none", pad=1)  # fmt: skip
+    # independent path: J's spectrum straight from the core
+    j = (v * q).sum(axis=1)
+    n_lag = round(4.0 / DT) + 1
+    _, s_j = cosine_spectrum(autocorrelation(j[:6000] - j[:6000].mean(axis=0), n_lag),
+                             DT, window="none", pad=1)  # fmt: skip
+    j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S  # 1 e·nm/ps in C·m/s
+    expected = (s_j * j_si**2 * c.PS_IN_S
+                / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
+    sigma = res["blocks"]["sigma_S_per_m"]["full"][0]
+    assert sigma == pytest.approx(expected, rel=1e-12)
+    alpha = res["blocks"]["alpha_n_per_cm"]["full"][0]
+    assert alpha == pytest.approx(
+        expected / (c.SPEED_OF_LIGHT_M_PER_S * c.VACUUM_PERMITTIVITY_F_PER_M) * c.CM_IN_M,
+        rel=1e-12)  # fmt: skip
+
+
+def test_harmonic_column_is_the_classical_one_times_the_factor():
+    rng = np.random.default_rng(11)
+    v = rng.normal(0, 0.3, (6000, 4, 3))
+    res = ir_from_velocities(v, [0.5, 0.5, -0.6, -0.4], DT, T, V_NM3,
+                             max_lag_ps=2.0, n_blocks=2)  # fmt: skip
+    qc = harmonic_correction(res["wavenumber_cm"], T)
+    for name in ("full", "cross"):
+        classical = res["classical"][name]["alpha_n_per_cm"]["mean"]
+        harmonic = res["harmonic"][name]["alpha_n_per_cm"]["mean"]
+        assert harmonic == pytest.approx(classical * qc, rel=1e-12, abs=1e-15)
+
+
+def test_refusals():
+    with pytest.raises(ValueError, match="shape"):
+        vdos_from_velocities(np.zeros((10, 3)), np.ones(1), DT, T, max_lag_ps=0.01)
+    with pytest.raises(ValueError, match="one entry per atom"):
+        ir_from_velocities(np.zeros((10, 2, 3)), np.ones(3), DT, T, V_NM3, max_lag_ps=0.01)
+    with pytest.raises(ValueError, match="max lag"):
+        vdos_from_velocities(np.zeros((100, 1, 3)), np.ones(1), DT, T,
+                             max_lag_ps=1.0, n_blocks=5)  # fmt: skip
+    with pytest.raises(ValueError, match="atom indices"):
+        ir_from_velocities(np.zeros((100, 2, 3)), np.ones(2), DT, T, V_NM3,
+                           species_atoms={"bad": np.array([2])}, max_lag_ps=0.01)  # fmt: skip
+
+
+H5_DT, H5_BOX_NM = 0.002, 4.0  # ps, nm (volume 64 nm³)
+H5_MASSES = np.array([7.0, 7.0, 35.0, 35.0, 12.0, 16.0, 12.0, 16.0])
+H5_CHARGES = np.array([0.8, 0.8, -0.8, -0.8, 0.3, -0.3, 0.3, -0.3])
+H5_SPECIES = {"cat": np.array([0, 1]), "an": np.array([2, 3]), "sol": np.array([4, 5, 6, 7])}
+
+
+def _h5_doc() -> dict:
+    li = {"name": "Li", "element": "Li", "mass_amu": 7.0, "charge_e": 0.8}
+    cl = {"name": "Cl", "element": "Cl", "mass_amu": 35.0, "charge_e": -0.8}
+    co = {"name": "C", "element": "C", "mass_amu": 12.0, "charge_e": 0.3}
+    ox = {"name": "O", "element": "O", "mass_amu": 16.0, "charge_e": -0.3}
+    return {
+        "molecule_types": {
+            "cat": {"formal_charge_e": 1, "atoms": [li], "bonds": []},
+            "an": {"formal_charge_e": -1, "atoms": [cl], "bonds": []},
+            "sol": {"formal_charge_e": 0, "atoms": [co, ox], "bonds": [{"atoms": [0, 1]}]},
+        },
+        "components": [
+            {"molecule_type": "cat", "count": 2},
+            {"molecule_type": "an", "count": 2},
+            {"molecule_type": "sol", "count": 2},
+        ],
+    }
+
+
+def _write_h5md(path: Path, velocities: np.ndarray | None, n_frames: int = 10) -> None:
+    """Same layout as test_io_chunks._write_h5md, with the charged/neutral species above."""
+    import h5py
+
+    n = velocities.shape[0] if velocities is not None else n_frames
+    steps = np.arange(n)
+    with h5py.File(path, "w") as fh:
+        p = fh.create_group("particles/all/position")
+        p["step"], p["time"] = steps, steps * H5_DT
+        p["value"] = np.zeros((n, len(H5_MASSES), 3))
+        if velocities is not None:
+            vg = fh.create_group("particles/all/velocity")
+            vg["step"], vg["time"], vg["value"] = steps, steps * H5_DT, velocities
+        e = fh.create_group("particles/all/box/edges")
+        e["step"], e["time"] = steps, steps * H5_DT
+        e["value"] = np.tile(np.eye(3) * H5_BOX_NM, (n, 1, 1))
+        u = fh.create_group("parameters/ucmd")
+        u["system_json"] = json.dumps(_h5_doc())
+        u.attrs["engine_version"] = "synthetic"
+
+
+@pytest.fixture
+def h5md_velocities(tmp_path: Path):
+    """H5MD of harmonically oscillating ions (cat/an) and neutral diatomics (sol)."""
+    v = _thermal_oscillators(1000.0, H5_MASSES, 2000, seed=5)
+    path = tmp_path / "traj.h5"
+    _write_h5md(path, v)
+    return path, v
+
+
+def test_spectra_from_h5md_matches_the_array_cores(h5md_velocities):
+    """spectra_from_h5md's IR and VDOS equal ir_from_velocities/vdos_from_velocities run on
+    the same arrays."""
+    path, v = h5md_velocities
+    kw = {"max_lag_ps": 1.0, "n_blocks": 2, "window": "none", "pad": 1}
+    res = spectra_from_h5md(path, T, **kw)
+    ref = ir_from_velocities(v, H5_CHARGES, H5_DT, T, H5_BOX_NM**3,
+                             species_atoms=H5_SPECIES, **kw)  # fmt: skip
+    for key in ("full", "cat", "an", "sol", "cross"):
+        got = res["ir"]["classical"][key]["sigma_S_per_m"]["mean"]
+        want = ref["classical"][key]["sigma_S_per_m"]["mean"]
+        assert got == pytest.approx(want, rel=1e-12)
+    vd = vdos_from_velocities(v, H5_MASSES, H5_DT, T, **kw)
+    got = res["vdos"]["all"]["vdos_per_cm"]["mean"]
+    assert got == pytest.approx(vd["vdos_per_cm"]["mean"], rel=1e-12)
+    assert set(res["vdos"]) == {"all", "cat", "an", "sol"}
+
+
+def test_chunk_size_does_not_change_results(h5md_velocities):
+    path, _ = h5md_velocities
+    kw = {"max_lag_ps": 1.0, "n_blocks": 2, "window": "none", "pad": 1}
+    whole = spectra_from_h5md(path, T, chunk_frames=10000, **kw)
+    seven = spectra_from_h5md(path, T, chunk_frames=7, **kw)
+    for key in ("full", "cross"):
+        a = whole["ir"]["classical"][key]["sigma_S_per_m"]["mean"]
+        b = seven["ir"]["classical"][key]["sigma_S_per_m"]["mean"]
+        assert a == pytest.approx(b, rel=1e-12)
+    a = whole["vdos"]["all"]["vdos_per_cm"]["mean"]
+    b = seven["vdos"]["all"]["vdos_per_cm"]["mean"]
+    assert a == pytest.approx(b, rel=1e-12)
+
+
+def test_neutral_only_drops_the_ion_current(h5md_velocities):
+    path, v = h5md_velocities
+    kw = {"max_lag_ps": 1.0, "n_blocks": 2, "window": "none", "pad": 1}
+    res = spectra_from_h5md(path, T, neutral_only=True, **kw)
+    sol = H5_SPECIES["sol"]
+    ref = ir_from_velocities(v[:, sol, :], H5_CHARGES[sol], H5_DT, T, H5_BOX_NM**3,
+                             species_atoms={"sol": np.arange(len(sol))}, **kw)  # fmt: skip
+    got = res["ir"]["classical"]["full"]["sigma_S_per_m"]["mean"]
+    assert got == pytest.approx(ref["classical"]["full"]["sigma_S_per_m"]["mean"], rel=1e-12)
+    assert list(res["ir"]["classical"]) == ["full", "sol", "cross"]
+    full = spectra_from_h5md(path, T, **kw)["ir"]["classical"]["full"]["sigma_S_per_m"]["mean"]
+    assert not np.allclose(got, full)  # the ions do carry current
+
+
+def test_cli_spectra_writes_both_tables(h5md_velocities, tmp_path, capsys):
+    path, _ = h5md_velocities
+    prefix = tmp_path / "spec"
+    rc = cli_main(["spectra", str(path), "--temperature-K", str(T), "--max-lag-ps", "1.0",
+                   "--n-blocks", "2", "--window", "none", "--chunk-frames", "7",
+                   "--out-prefix", str(prefix)])  # fmt: skip
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["ir_series"] == ["full", "self:cat", "self:an", "self:sol", "cross"]
+    assert summary["vdos_groups"] == ["all", "cat", "an", "sol"]
+    assert len(summary["tables"]) == 2
+    for stem, ycol, gcol in (("spec-ir.tsv", "alpha_n_classical_per_cm", "series"),
+                             ("spec-vdos.tsv", "vdos_per_cm", "group")):  # fmt: skip
+        lines = (tmp_path / stem).read_text(encoding="utf-8").splitlines()
+        assert lines[0] == "# ucmd-table 1"
+        plot = next(line for line in lines if line.startswith("# plot:"))
+        assert f"x=wavenumber_cm y={ycol} group={gcol}" in plot
+        header = next(line for line in lines if not line.startswith("#")).split("\t")
+        assert {"wavenumber_cm", ycol, gcol} <= set(header)
+        body = [line for line in lines if not line.startswith("#")][1:]
+        assert body and all(len(line.split("\t")) == len(header) for line in body)
+
+
+def test_missing_velocities_raise_the_io_error(tmp_path: Path):
+    path = tmp_path / "no_vel.h5"
+    _write_h5md(path, None)
+    with pytest.raises(ValueError, match="no velocities"):
+        spectra_from_h5md(path, T)
