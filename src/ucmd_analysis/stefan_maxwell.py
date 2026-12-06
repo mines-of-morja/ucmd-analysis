@@ -20,6 +20,16 @@ n(n−1)/2 values; the solvent–solvent ones are small differences of large num
 
 The measured L is symmetrised and projected onto Σ M_i L_ij = 0 (P L P, P = 1 − M Mᵀ/|M|²); how
 far it was from that constraint is reported (`constraint_violation`).
+
+`stefan_maxwell_green_kubo` is the Green–Kubo form of the same matrix, L_ij = 1/(3 k_B T V)
+∫⟨J_i(0)·J_j(t)⟩dt with the species currents of `green_kubo` (A1.5), next to the Einstein form
+over the same lags. Like A1.5 it checks the analysis, not the statistics.
+
+Validation (A8 design §7 of UnitcellMD): A8.1, the round trip Đ → L → Đ
+(`tests/test_stefan_maxwell.py`); A8.2, a synthetic trajectory with prescribed Đ whose L is built
+by an independent route (the friction balance solved as a response problem), recovered within
+3 block errors; A8.3, Green–Kubo against Einstein for every L_ij of that trajectory, within the
+A1.5 criterion (`tests/test_stefan_maxwell_trajectory.py`).
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ import numpy as np
 
 from . import constants as c
 from .fit import FitWindow, slope
+from .green_kubo import running_integral, species_current
 from .io import Trajectory
 from .molecules import barycentric
 from .msd import cross_msd, msd_series
@@ -81,9 +92,52 @@ def stefan_maxwell_from_onsager(lmat: np.ndarray, conc: np.ndarray, masses: np.n
     return out
 
 
+def _groups(traj: Trajectory, species: list[str] | None, merge: dict[str, list[str]] | None):
+    """Names, masses (amu), counts and member weights of the analysed (pseudo-)species."""
+    sys = traj.system
+    base = species or [n for n in sys.species if sys.species[n].count > 0]
+    merge = merge or {}
+    merged = {m for group in merge.values() for m in group}
+    unknown = [m for m in merged if m not in base]
+    if unknown:
+        raise ValueError(f"cannot merge {unknown[0]!r}: not a species of this analysis")
+    names = [x for x in base if x not in merged] + list(merge)
+    mass_of = {s: float(sys.species[s].masses.sum()) for s in base}
+    count_of = {s: float(sys.species[s].count) for s in base}
+    masses = np.empty(len(names))
+    counts = np.empty(len(names))
+    weight: dict[str, dict[str, float]] = {}  # name -> member -> multiplier of its Σ Δr
+    for i, name in enumerate(names):
+        members = merge.get(name, [name])
+        counts[i] = sum(count_of[m] for m in members)
+        masses[i] = sum(count_of[m] * mass_of[m] for m in members) / counts[i]
+        weight[name] = {m: mass_of[m] / masses[i] if name in merge else 1.0 for m in members}
+    return base, names, masses, counts, weight
+
+
+def _frame_interval(traj: Trajectory) -> float:
+    dt = np.diff(traj.times_ps)
+    if len(dt) == 0 or not np.allclose(dt, dt[0], rtol=1e-6):
+        raise ValueError("frames must be equally spaced")
+    return float(dt[0])
+
+
+def _record(results: dict[str, list[float]], names: list[str], lproj: np.ndarray,
+            dsm: np.ndarray) -> None:  # fmt: skip
+    n = len(names)
+    for i in range(n):
+        for j in range(i, n):
+            results.setdefault(f"L_{names[i]}_{names[j]}", []).append(lproj[i, j])
+            if i != j:
+                results.setdefault(f"D_SM_{names[i]}_{names[j]}_m2_per_s", []).append(dsm[i, j])
+                results.setdefault(f"inv_D_SM_{names[i]}_{names[j]}_s_per_m2", []).append(
+                    1.0 / dsm[i, j]
+                )
+
+
 def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str] | None = None,
                    merge: dict[str, list[str]] | None = None, n_blocks: int = 5,
-                   window: FitWindow | None = None) -> dict:  # fmt: skip
+                   window: FitWindow | None = None, keep_blocks: bool = False) -> dict:  # fmt: skip
     """L_ij of all species (barycentric frame) and the Stefan–Maxwell Đ_ij, with block errors.
 
     Species are the molecule types with a nonzero count (default: all, in manifest order). Keys:
@@ -97,35 +151,18 @@ def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str]
     Đ_ij passes through a pole where the friction K_ij ∝ 1/Đ_ij changes sign, so a block or
     replica average of Đ is not meaningful for a weakly coupled pair (Li⁺–PF6⁻ here: a change of
     L₊₋ by its own noise moves Đ₊₋ from +7e-10 through ±∞ to −1e-10 m²/s). `inv_D_SM_*_s_per_m2`
-    = 1/Đ_ij is the well-behaved quantity: average that, and read Đ from its mean."""
+    = 1/Đ_ij is the well-behaved quantity: average that, and read Đ from its mean.
+    `keep_blocks` adds the per-block values under `_blocks`."""
     window = window or FitWindow()
-    dt = np.diff(traj.times_ps)
-    if len(dt) == 0 or not np.allclose(dt, dt[0], rtol=1e-6):
-        raise ValueError("frames must be equally spaced")
+    dt = _frame_interval(traj)
     sys = traj.system
-    base = species or [n for n in sys.species if sys.species[n].count > 0]
-    merge = merge or {}
-    merged = {m for group in merge.values() for m in group}
-    unknown = [m for m in merged if m not in base]
-    if unknown:
-        raise ValueError(f"cannot merge {unknown[0]!r}: not a species of this analysis")
-    names = [x for x in base if x not in merged] + list(merge)
+    base, names, masses, counts, weight = _groups(traj, species, merge)
     n = len(names)
-    mass_of = {s: float(sys.species[s].masses.sum()) for s in base}
-    count_of = {s: float(sys.species[s].count) for s in base}
     com = {s: barycentric(traj, sys.species[s]) for s in base}
-    masses = np.empty(n)
-    counts = np.empty(n)
-    weight: dict[str, dict[str, float]] = {}  # name -> member -> multiplier of its Σ Δr
-    for i, name in enumerate(names):
-        members = merge.get(name, [name])
-        counts[i] = sum(count_of[m] for m in members)
-        masses[i] = sum(count_of[m] * mass_of[m] for m in members) / counts[i]
-        weight[name] = {m: mass_of[m] / masses[i] if name in merge else 1.0 for m in members}
     kt = c.BOLTZMANN_J_PER_K * temperature_K
     results: dict[str, list[float]] = {}
     for block in blocks(len(traj), n_blocks):
-        lags = np.arange(block.stop - block.start) * dt[0]
+        lags = np.arange(block.stop - block.start) * dt
         volume_m3 = float(traj.volumes_nm3()[block].mean()) * c.NM_IN_M**3
         sums = {
             name: sum(w * com[m][block].sum(axis=1) for m, w in weight[name].items())
@@ -142,14 +179,7 @@ def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str]
         conc = counts / volume_m3
         dsm = stefan_maxwell_from_onsager(lproj, conc, masses, kt)
         results.setdefault("constraint_violation", []).append(viol)
-        for i in range(n):
-            for j in range(i, n):
-                results.setdefault(f"L_{names[i]}_{names[j]}", []).append(lproj[i, j])
-                if i != j:
-                    results.setdefault(f"D_SM_{names[i]}_{names[j]}_m2_per_s", []).append(dsm[i, j])
-                    results.setdefault(f"inv_D_SM_{names[i]}_{names[j]}_s_per_m2", []).append(
-                        1.0 / dsm[i, j]
-                    )
+        _record(results, names, lproj, dsm)
     out = {k: dict(zip(("mean", "sem"), mean_sem(v), strict=True)) for k, v in results.items()}
     out["_meta"] = {
         "temperature_K": temperature_K,
@@ -157,10 +187,93 @@ def stefan_maxwell(traj: Trajectory, temperature_K: float, *, species: list[str]
         "merged": merge,
         "masses_amu": masses.tolist(),
         "frames": len(traj),
-        "frame_interval_ps": float(dt[0]),
+        "frame_interval_ps": dt,
         "blocks": n_blocks,
         "fit_window_fraction": [window.start, window.stop],
         "convention": "c_i f_i = sum_j K_ij (u_i - u_j), K_ij = kT c_i c_j/(c_T D_ij); "
         "barycentric frame, mu per molecule (module docstring)",
     }
+    if keep_blocks:
+        out["_blocks"] = dict(results)
     return out
+
+
+def stefan_maxwell_green_kubo(traj: Trajectory, temperature_K: float, *,
+                              plateau_ps: tuple[float, float], max_lag_ps: float,
+                              species: list[str] | None = None,
+                              merge: dict[str, list[str]] | None = None,
+                              n_blocks: int = 5) -> dict:  # fmt: skip
+    """Green–Kubo L_ij of all species and the Đ_ij from it, next to the Einstein form of
+    `stefan_maxwell` fitted over the same lags (`plateau_ps`), on the same blocks.
+
+    L_ij is the mean of the running integral over `plateau_ps` (no default: fix it before the
+    comparison), with J_i = Σ_m w_m `species_current`(m) for the members m of species i (weights as
+    in `stefan_maxwell`). Keys: `green_kubo` and `einstein_same_window` (each `L_<i>_<j>`,
+    `D_SM_<i>_<j>_m2_per_s`, `inv_D_SM_<i>_<j>_s_per_m2`, `constraint_violation`; mean ± SEM over
+    blocks) and `difference` (Green–Kubo − Einstein of every L_ij, paired by block). Both forms of
+    one trajectory agree by construction when the sampling resolves the velocity correlation: this
+    is a test of the analysis, not an independent estimate (A1.5)."""
+    if traj.velocities_nm_per_ps is None:
+        raise ValueError("the trajectory carries no velocities (read_h5md(..., velocities=True))")
+    dt = _frame_interval(traj)
+    lo, hi = plateau_ps
+    if not 0 <= lo < hi <= max_lag_ps * (1 + 1e-9):
+        raise ValueError(f"plateau window {lo}–{hi} ps must lie within 0–{max_lag_ps} ps")
+    n_lag = round(max_lag_ps / dt) + 1
+    size = len(traj) // n_blocks
+    if size < 4 * n_lag:
+        raise ValueError(
+            f"blocks of {size} frames are too short for lags up to {max_lag_ps} ps ({n_lag} "
+            "frames): at least four times as many are needed"
+        )
+    sys = traj.system
+    base, names, masses, counts, weight = _groups(traj, species, merge)
+    n = len(names)
+    current = {s: species_current(traj, sys.species[s]) for s in base}
+    flux = {name: sum(w * current[m] for m, w in weight[name].items()) for name in names}
+    lags = np.arange(n_lag) * dt
+    inside = (lags >= lo - 1e-9) & (lags <= hi + 1e-9)
+    if not inside.any():
+        raise ValueError(f"plateau window {lo}–{hi} ps holds no sample")
+    kt = c.BOLTZMANN_J_PER_K * temperature_K
+    gk: dict[str, list[float]] = {}
+    for block in blocks(len(traj), n_blocks):
+        volume_m3 = float(traj.volumes_nm3()[block].mean()) * c.NM_IN_M**3
+        pre = c.NM2_PER_PS_IN_M2_PER_S / (3.0 * kt * volume_m3)
+        lmat = np.empty((n, n))
+        for i in range(n):
+            for j in range(i, n):
+                run = running_integral(flux[names[i]][block], flux[names[j]][block], dt, n_lag)
+                lmat[i, j] = lmat[j, i] = pre * float(run[inside].mean())
+        lproj, viol = project_onsager(lmat, masses)
+        dsm = stefan_maxwell_from_onsager(lproj, counts / volume_m3, masses, kt)
+        gk.setdefault("constraint_violation", []).append(viol)
+        _record(gk, names, lproj, dsm)
+    span = size * dt
+    ein = stefan_maxwell(traj, temperature_K, species=species, merge=merge, n_blocks=n_blocks,
+                         window=FitWindow(lo / span, hi / span), keep_blocks=True)  # fmt: skip
+    same = ein["_blocks"]
+
+    def stat(values) -> dict[str, float]:
+        return dict(zip(("mean", "sem"), mean_sem(values), strict=True))
+
+    return {
+        "green_kubo": {k: stat(v) for k, v in gk.items()},
+        "einstein_same_window": {k: stat(v) for k, v in same.items()},
+        "difference": {
+            k: stat(np.subtract(gk[k], same[k])) for k in gk if k.startswith("L_")
+        },  # Green–Kubo − Einstein over the plateau window, paired by block
+        "_meta": {
+            "temperature_K": temperature_K,
+            "species": names,
+            "merged": merge or {},
+            "masses_amu": masses.tolist(),
+            "frames": len(traj),
+            "frame_interval_ps": dt,
+            "blocks": n_blocks,
+            "plateau_ps": [lo, hi],
+            "max_lag_ps": max_lag_ps,
+            "note": "both forms use the same trajectory: agreement is a test of the analysis, "
+            "not an independent estimate",
+        },
+    }
