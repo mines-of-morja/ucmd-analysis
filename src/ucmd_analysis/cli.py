@@ -1,6 +1,7 @@
 """`ucmd-analyze`: transport, structure and density of a spec H5MD trajectory (JSON output).
 
     ucmd-analyze transport TRAJ.h5 --temperature-K 293.15 --cation Li --anion PF6 [--skip-ps 0]
+                      [--tdf 1.8]
     ucmd-analyze onsager-gk TRAJ.h5 --temperature-K 293.15 --plateau-ps 1 2 --max-lag-ps 3
     ucmd-analyze tdf TRAJ.h5 --k-max-per-nm 4 [--form matrix|scalar|coulomb]
     ucmd-analyze stefan-maxwell TRAJ.h5 --temperature-K 298.15 [--skip-ps 500]
@@ -10,6 +11,10 @@
     ucmd-analyze clusters TRAJ.h5 --cation Li:Li --anion PF6:P [--r-cut-nm auto]
     ucmd-analyze shell TRAJ.h5 --a Li:Li --b EC:O:1 --b EMC:O:1 --b PF6:P [--r-cut-nm auto ...]
     ucmd-analyze residence TRAJ.h5 --a Li:Li --b EC:O:1 [--r-cut-nm auto] [--tstar-ps 0]
+    ucmd-analyze spectra TRAJ.h5 --temperature-K 298.15 [--vdos-group EC:O:1] [--out-prefix P]
+    ucmd-analyze raman TRAJ.h5 --model EC=EC.npz --model PF6=PF6.npz --temperature-K 298.15
+        [--max-lag-ps 5] [--n-blocks 5] [--r-cut-nm auto|<nm>] [--chunk-frames N]
+        [--out-prefix P]
 
 Atom groups are MOLECULE:ELEMENT[:BONDS], e.g. EC:O:1 for the carbonyl oxygens of EC.
 """
@@ -17,8 +22,10 @@ Atom groups are MOLECULE:ELEMENT[:BONDS], e.g. EC:O:1 for the carbonyl oxygens o
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -27,7 +34,11 @@ from .association import clusters_with_blocks, contacts, shell_composition, with
 from .dielectric import dielectric
 from .green_kubo import onsager_green_kubo
 from .hvap import hvap, potential_series
-from .io import read_h5md
+from .io import read_h5md, read_h5md_chunks
+from .ir_vdos import spectra_from_h5md, write_tables
+from .raman import raman_spectrum
+from .raman_model import load_model, system_alpha, write_raman_table
+from .salt_diffusion import salt_diffusion_from_transport
 from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
 from .thermodynamic_factor import thermodynamic_factor
@@ -55,6 +66,104 @@ def _r_cut(traj, a: np.ndarray, b: np.ndarray, value: str) -> float:
     return coordination(rr, g, 1.0)[1]
 
 
+def _raman(args, ap: argparse.ArgumentParser) -> int:
+    """`raman` (A10): α(t) from QM derivative models, chunk-wise, then one spectrum per series."""
+    models: dict[str, dict] = {}
+    provenance: dict[str, dict] = {}
+    for item in args.model:
+        name, _, path = item.partition("=")
+        if not path:
+            ap.error(f"--model needs SPECIES=PATH, got {item!r}")
+        model = load_model(path)
+        if model["molecule_type"] != name:
+            ap.error(f"--model {item!r}: the file's molecule_type is {model['molecule_type']!r}")
+        models[name] = model
+        provenance[name] = {
+            "path": path,
+            "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        }
+    carbonyl, li, r_cut = [], None, None
+    if args.r_cut_nm is not None:
+        head = read_h5md(args.trajectory, stop=200)
+        system = head.system
+        li = _group(system, f"{args.cation}:{args.cation}")
+        carbonyl = [
+            name
+            for name in models
+            if name in system.species and len(system.atoms_where(name, "O", bonded=1))
+        ]
+        if not carbonyl:
+            ap.error("--r-cut-nm needs a modelled species with a carbonyl O (one bond)")
+        o_all = np.concatenate([system.atoms_where(n, "O", bonded=1) for n in carbonyl])
+        r_cut = _r_cut(head, li, o_all, args.r_cut_nm)
+    parts: dict[str, list[np.ndarray]] = {}
+    skipped = unused = bound_fraction = None
+    dt_ps, frames = None, 0
+    for chunk in read_h5md_chunks(args.trajectory, chunk_frames=args.chunk_frames):
+        if dt_ps is None:
+            dt_ps = float(np.median(np.diff(chunk.times_ps)))
+        frames += len(chunk)
+        out = system_alpha(chunk, models, li_group=li, carbonyl_groups=carbonyl, r_cut_nm=r_cut)
+        for key, value in out["series"].items():
+            parts.setdefault(key, []).append(value)
+        skipped, unused = out["skipped_species"], out["unused_models"]
+        bound_fraction = out["bound_fraction"]
+    series = {k: np.concatenate(v) for k, v in parts.items()}
+    results = {
+        k: raman_spectrum(
+            v, dt_ps, args.temperature_K, max_lag_ps=args.max_lag_ps, n_blocks=args.n_blocks
+        )
+        for k, v in series.items()
+    }
+    notes = [
+        f"T = {args.temperature_K} K; Hann window; {args.n_blocks} blocks; "
+        f"max lag {args.max_lag_ps} ps; dt = {dt_ps} ps; {frames} frames",
+        "bound/free is the instantaneous per-frame state (first version); A10 §5 assigns the "
+        "state at each window's time origin — an exchanging molecule counts per frame here",
+        "classical spectra are the headline; harmonic = classical × βħω/(1−e^{−βħω}); "
+        "no Stokes (ω_L−ω)⁴ factor; intensities in a₀⁶·ps",
+    ]
+    if r_cut is not None:
+        how = "auto: first minimum of g(Li–O(carbonyl))" if args.r_cut_nm == "auto" else "given"
+        notes.insert(0, f"r_cut_nm = {r_cut} ({how}); carbonyl species: {', '.join(carbonyl)}")
+    else:
+        notes.insert(0, "no bound/free split (--r-cut-nm not given)")
+    if args.out_prefix:
+        title = f"Raman spectrum, {Path(args.trajectory).name}, {args.temperature_K} K"
+        model_notes = [f"model {n}: {p['path']} (sha256 {p['sha256']})"
+                       for n, p in sorted(provenance.items())]  # fmt: skip
+        write_raman_table(Path(f"{args.out_prefix}-raman.tsv"), results, title=title,
+                          notes=[*notes, *model_notes])  # fmt: skip
+    json.dump(
+        {
+            "trajectory": args.trajectory,
+            "frames": frames,
+            "series": sorted(results),
+            "settings": {
+                "dt_ps": dt_ps,
+                "max_lag_ps": args.max_lag_ps,
+                "n_blocks": args.n_blocks,
+                "temperature_K": args.temperature_K,
+                "window": "hann",
+                "pad": 4,
+                "chunk_frames": args.chunk_frames,
+            },
+            "models": provenance,
+            "r_cut_nm": r_cut,
+            "carbonyl_species": carbonyl,
+            "bound_fraction": bound_fraction,
+            "skipped_species": skipped,
+            "unused_models": unused,
+            "table": f"{args.out_prefix}-raman.tsv" if args.out_prefix else None,
+            "notes": notes,
+        },
+        sys.stdout,
+        indent=1,
+    )
+    print()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ucmd-analyze", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
@@ -77,6 +186,20 @@ def main(argv: list[str] | None = None) -> int:
     vi.add_argument("--skip-ps", type=float, default=0.0)
     vi.add_argument("--max-lag-ps", type=float, default=5.0)
     vi.add_argument("--blocks", type=int, default=5)
+    spc = sub.add_parser("spectra", help="VDOS and IR spectrum from H5MD velocities (A9)")
+    spc.add_argument("trajectory")
+    spc.add_argument("--temperature-K", type=float, required=True)
+    spc.add_argument("--vdos-group", action="append", default=None, metavar="G",
+                     help="species name or MOLECULE:ELEMENT[:BONDS]; repeatable "
+                          "(default: 'all' plus one per species)")  # fmt: skip
+    spc.add_argument("--neutral-only", action="store_true",
+                     help="restrict the IR current to neutral molecule types")  # fmt: skip
+    spc.add_argument("--window", choices=["hann", "none"], default="hann")
+    spc.add_argument("--n-blocks", type=int, default=5)
+    spc.add_argument("--max-lag-ps", type=float, default=None,
+                     help="default: half the block length")  # fmt: skip
+    spc.add_argument("--chunk-frames", type=int, default=5000)
+    spc.add_argument("--out-prefix", help="writes <prefix>-ir.tsv and <prefix>-vdos.tsv")
     for p in (t, df, r, d, cl, sh, rs, di, gk, td, sm):
         p.add_argument("trajectory")
         p.add_argument("--skip-ps", type=float, default=0.0)
@@ -93,6 +216,9 @@ def main(argv: list[str] | None = None) -> int:
                         "(record its source)")  # fmt: skip
     t.add_argument("--nu-e-err-cm3-per-mol", type=float, default=None,
                    help="its error; needs --nu-e-cm3-per-mol")  # fmt: skip
+    t.add_argument("--tdf", type=float, default=None,
+                   help="thermodynamic factor 1 + dln f±/dln c (molarity basis, TDF_newman of "
+                        "`ucmd-analyze tdf`): adds the salt diffusion coefficient D±")  # fmt: skip
     td.add_argument("--cation", default="Li")
     td.add_argument("--anion", default="PF6")
     td.add_argument("--k-max-per-nm", type=float, required=True,
@@ -149,6 +275,27 @@ def main(argv: list[str] | None = None) -> int:
     hv.add_argument("--temperature-K", type=float, required=True)
     hv.add_argument("--skip-ps", type=float, default=0.0, help="skipped in both tables")
     hv.add_argument("--blocks", type=int, default=5)
+    ra = sub.add_parser("raman", help="Raman spectra from QM polarizability models (A10)")
+    ra.add_argument("trajectory")
+    ra.add_argument("--model", action="append", required=True, metavar="SPECIES=PATH",
+                    help="one NPZ model file (tools/qm) per modelled molecule type")  # fmt: skip
+    ra.add_argument("--temperature-K", type=float, required=True)
+    ra.add_argument("--max-lag-ps", type=float, default=5.0)
+    ra.add_argument("--n-blocks", type=int, default=5)
+    ra.add_argument(
+        "--r-cut-nm",
+        default=None,
+        help="bound/free split of carbonyl species against Li: a number or auto",
+    )
+    ra.add_argument("--cation", default="Li")
+    ra.add_argument(
+        "--chunk-frames",
+        type=int,
+        default=5000,
+        help="frames read at a time; only the α(t) series are kept in memory",
+    )
+    ra.add_argument("--out-prefix", default=None,
+                    help="writes PREFIX-raman.tsv in the ucmd-table format")  # fmt: skip
     args = ap.parse_args(argv)
     if args.command == "transport":
         if args.nu_e_err_cm3_per_mol is not None and args.nu_e_cm3_per_mol is None:
@@ -172,6 +319,24 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(out, sys.stdout, indent=1)
         print()
         return 0
+    if args.command == "spectra":
+        result = spectra_from_h5md(args.trajectory, args.temperature_K,
+                                   vdos_groups=args.vdos_group, neutral_only=args.neutral_only,
+                                   max_lag_ps=args.max_lag_ps, n_blocks=args.n_blocks,
+                                   window=args.window, chunk_frames=args.chunk_frames)  # fmt: skip
+        out = {
+            "meta": result["meta"],
+            "ir_series": ["full", *(f"self:{n}" for n in result["meta"]["ir_species"]), "cross"],
+            "vdos_groups": list(result["vdos"]),
+            "notes": result["ir"]["notes"],
+        }
+        if args.out_prefix:
+            out["tables"] = [str(p) for p in write_tables(args.out_prefix, result)]
+        json.dump(out, sys.stdout, indent=1)
+        print()
+        return 0
+    if args.command == "raman":
+        return _raman(args, ap)
     vel = args.command == "onsager-gk"
     traj = read_h5md(args.trajectory, velocities=vel)
     k = _skip(traj, args.skip_ps)
@@ -184,7 +349,11 @@ def main(argv: list[str] | None = None) -> int:
             viscosity_Pa_s=None if args.viscosity_mPa_s is None else args.viscosity_mPa_s * 1e-3,
             nu_e_cm3_per_mol=args.nu_e_cm3_per_mol,
             nu_e_err_cm3_per_mol=args.nu_e_err_cm3_per_mol,
+            keep_blocks=args.tdf is not None,
         )  # fmt: skip
+        if args.tdf is not None:
+            out["salt_diffusion"] = salt_diffusion_from_transport(out, args.tdf)
+            del out["_blocks"]
     elif args.command == "stefan-maxwell":
         merge = {k: v.split(",") for k, v in (m.split("=", 1) for m in args.merge)}
         out = stefan_maxwell(traj, args.temperature_K, merge=merge, n_blocks=args.blocks,

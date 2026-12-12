@@ -1,0 +1,354 @@
+"""VDOS and IR absorption from velocities (A9): array cores, chunked H5MD reading, tables.
+
+Design: UnitcellMD docs/design/A9-vdos-ir.md §2–§8. The cores vdos_from_velocities and
+ir_from_velocities operate on arrays; spectra_from_h5md reads velocities chunk-wise out of an
+H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables the GUI draws.
+
+- **VDOS (mass-weighted):** C(k) = Σ_a m_a ⟨v_a(0)·v_a(k)⟩ is the autocorrelation of
+  √m·v (the core sums over components). Reported is g(ν̃) = 2c·S(ν̃)/(k_B T) with k_B T in
+  amu·nm²/ps² (1 amu·nm²/ps² = 1 kJ/mol per particle), so by the core's sum rule and
+  equipartition ∫₀^∞ g dν̃ = 3·n_atoms (the classical degrees-of-freedom count).
+- **IR (charge current):** the cell dipole of ions in a periodic box is ill-defined, its
+  derivative is not: J(t) = Σ_a q_a v_a (e·nm/ps). With ω²⟨MM⟩(ω) = ⟨JJ⟩(ω),
+  σ(ν̃) = β·S_J(ν̃)/(6V) in SI S/m and α(ν̃)·n(ν̃) = σ/(c·ε₀) in cm⁻¹ (n taken constant, so
+  the reported quantity is α·n, not α). The DC conductivity lives at the low-ν̃ end of σ.
+- **Self and cross:** J = Σ_s J_s over molecule species → ⟨JJ⟩ = Σ_s⟨J_sJ_s⟩ + cross terms.
+  Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
+  series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
+- **Drift:** the per-block mean of √m·v (VDOS) or J (IR) is subtracted before the ACF
+  (thermostat barycentre drift).
+- **Intensities:** classical headline; the harmonic column multiplies α·n by the core's
+  βħω/(1 − e^{−βħω}) (a model assumption). Errors: spectra per contiguous block, mean ± sem.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from . import constants as c
+from .io import read_h5md_chunks
+from .spectra import autocorrelation, cosine_spectrum, harmonic_correction
+from .uncertainty import blocks
+
+
+def _check_velocities(v_nm_per_ps: np.ndarray, per_atom: np.ndarray, name: str) -> np.ndarray:
+    v = np.asarray(v_nm_per_ps, dtype=float)
+    if v.ndim != 3 or v.shape[2] != 3:
+        raise ValueError(f"velocities must have shape (frames, atoms, 3), got {v.shape}")
+    if np.asarray(per_atom).shape != (v.shape[1],):
+        raise ValueError(f"{name} must have shape ({v.shape[1]},), one entry per atom")
+    return v
+
+
+def _lag_and_block(n_frames: int, dt_ps: float, max_lag_ps: float,
+                   n_blocks: int) -> tuple[int, int]:  # fmt: skip
+    n_lag = round(max_lag_ps / dt_ps) + 1
+    size = n_frames // n_blocks
+    if size < n_lag:
+        raise ValueError(
+            f"blocks of {size} frames are shorter than the max lag of {n_lag} frames "
+            f"({max_lag_ps} ps); use fewer blocks or a shorter max lag"
+        )
+    return n_lag, size
+
+
+def _summary(values: np.ndarray, n_blocks: int) -> dict:
+    sem = (
+        values.std(axis=0, ddof=1) / np.sqrt(n_blocks)
+        if n_blocks > 1
+        else np.full(values.shape[1], np.nan)
+    )
+    return {"mean": values.mean(axis=0), "sem": sem}
+
+
+def vdos_from_velocities(v_nm_per_ps: np.ndarray, masses_amu: np.ndarray, dt_ps: float,
+                         temperature_K: float, *, max_lag_ps: float, n_blocks: int = 5,
+                         window: str = "hann", pad: int = 4) -> dict:  # fmt: skip
+    """Mass-weighted VDOS g(ν̃) of velocities sampled every dt_ps, block mean ± sem.
+
+    Normalized so that ∫₀^∞ g dν̃ = 3·n_atoms (equipartition and the core's sum rule).
+    """
+    v = _check_velocities(v_nm_per_ps, masses_amu, "masses_amu")
+    m = np.asarray(masses_amu, dtype=float)
+    return _vdos_from_weighted(v * np.sqrt(m)[None, :, None], dt_ps, temperature_K,
+                               max_lag_ps=max_lag_ps, n_blocks=n_blocks, window=window,
+                               pad=pad)  # fmt: skip
+
+
+def _vdos_from_weighted(weighted: np.ndarray, dt_ps: float, temperature_K: float, *,
+                        max_lag_ps: float, n_blocks: int, window: str,
+                        pad: int) -> dict:  # fmt: skip
+    """vdos_from_velocities of an already mass-weighted series (frames, atoms, 3)."""
+    n_lag, size = _lag_and_block(weighted.shape[0], dt_ps, max_lag_ps, n_blocks)
+
+    per = []
+    for s in blocks(weighted.shape[0], n_blocks):
+        x = weighted[s]
+        acf = autocorrelation(x - x.mean(axis=0), n_lag)
+        nu, spectrum = cosine_spectrum(acf, dt_ps, window=window, pad=pad)
+        per.append(spectrum)
+    kt = c.BOLTZMANN_J_PER_K * temperature_K / c.KJMOL_IN_J  # amu·nm²/ps²
+    g = 2.0 * c.SPEED_OF_LIGHT_CM_PER_PS * np.stack(per) / kt
+
+    return {
+        "wavenumber_cm": nu,
+        "vdos_per_cm": _summary(g, n_blocks),
+        "blocks": g,
+        "settings": {
+            "dt_ps": dt_ps,
+            "max_lag_ps": (n_lag - 1) * dt_ps,
+            "n_blocks": n_blocks,
+            "block_ps": size * dt_ps,
+            "window": window,
+            "pad": pad,
+            "temperature_K": temperature_K,
+            "n_atoms": weighted.shape[1],
+        },
+        "notes": [
+            "g(ν̃) = 2c·S(ν̃)/(k_B T) of C(t) = Σ_a m_a⟨v_a(0)·v_a(t)⟩; ∫g dν̃ = 3·n_atoms",
+            "per-block mean velocity subtracted before the ACF (barycentre drift)",
+        ],
+    }
+
+
+def ir_from_velocities(v_nm_per_ps: np.ndarray, charges_e: np.ndarray, dt_ps: float,
+                       temperature_K: float, volume_nm3: float, *,
+                       species_atoms: dict[str, np.ndarray] | None = None,
+                       max_lag_ps: float, n_blocks: int = 5, window: str = "hann",
+                       pad: int = 4) -> dict:  # fmt: skip
+    """IR spectrum σ(ν̃) [S/m] and α·n(ν̃) [cm⁻¹] from the charge current J = Σ q_a v_a.
+
+    `species_atoms` maps a species name to its atom indices; each species gets a self
+    spectrum from J_s, and `cross` = full − Σ self (exactly, per block).
+    """
+    v = _check_velocities(v_nm_per_ps, charges_e, "charges_e")
+    q = np.asarray(charges_e, dtype=float)
+    species_atoms = species_atoms or {}
+    for name, idx in species_atoms.items():
+        idx = np.asarray(idx, dtype=int)
+        if idx.ndim != 1 or (len(idx) and (idx.min() < 0 or idx.max() >= v.shape[1])):
+            raise ValueError(f"species {name!r}: atom indices must lie in 0..{v.shape[1] - 1}")
+
+    j_full = (v * q[None, :, None]).sum(axis=1)
+    j_species = {name: (v[:, idx, :] * q[idx][None, :, None]).sum(axis=1)
+                 for name, idx in species_atoms.items()}  # fmt: skip
+    return _ir_from_currents(j_full, j_species, dt_ps, temperature_K, volume_nm3,
+                             max_lag_ps=max_lag_ps, n_blocks=n_blocks, window=window,
+                             pad=pad)  # fmt: skip
+
+
+def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_ps: float,
+                      temperature_K: float, volume_nm3: float, *, max_lag_ps: float,
+                      n_blocks: int, window: str, pad: int) -> dict:  # fmt: skip
+    """ir_from_velocities of ready currents: the total J and the per-species J_s, (frames, 3)."""
+    n_lag, size = _lag_and_block(len(j_full), dt_ps, max_lag_ps, n_blocks)
+    currents = {"full": j_full, **j_species}
+    names = ["full", *j_species, "cross"]
+
+    s_j: dict[str, list[np.ndarray]] = {name: [] for name in names}
+    for s in blocks(len(j_full), n_blocks):
+        per_block = {}
+        for name, j in currents.items():
+            jb = j[s]
+            acf = autocorrelation(jb - jb.mean(axis=0), n_lag)
+            nu, per_block[name] = cosine_spectrum(acf, dt_ps, window=window, pad=pad)
+        per_block["cross"] = per_block["full"] - sum(per_block[name] for name in j_species)
+        for name in names:
+            s_j[name].append(per_block[name])
+
+    # σ = β·S_J/(6V) in SI: S_J [e²·nm²/ps] → [C²·m²/s], V [nm³] → [m³], β = 1/(k_B T) [1/J].
+    j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S  # 1 e·nm/ps in C·m/s
+    to_sigma = j_si**2 * c.PS_IN_S / (6.0 * volume_nm3 * c.NM_IN_M**3)
+    to_sigma /= c.BOLTZMANN_J_PER_K * temperature_K
+    to_alpha_n = to_sigma / (c.SPEED_OF_LIGHT_M_PER_S * c.VACUUM_PERMITTIVITY_F_PER_M) * c.CM_IN_M
+    sigma = {name: np.stack(s_j[name]) * to_sigma for name in names}
+    alpha_n = {name: np.stack(s_j[name]) * to_alpha_n for name in names}
+    qc = harmonic_correction(nu, temperature_K)
+
+    return {
+        "wavenumber_cm": nu,
+        "classical": {
+            name: {
+                "sigma_S_per_m": _summary(sigma[name], n_blocks),
+                "alpha_n_per_cm": _summary(alpha_n[name], n_blocks),
+            }
+            for name in names
+        },
+        "harmonic": {
+            name: {"alpha_n_per_cm": _summary(alpha_n[name] * qc, n_blocks)} for name in names
+        },
+        "blocks": {"sigma_S_per_m": sigma, "alpha_n_per_cm": alpha_n},  # classical
+        "settings": {
+            "dt_ps": dt_ps,
+            "max_lag_ps": (n_lag - 1) * dt_ps,
+            "n_blocks": n_blocks,
+            "block_ps": size * dt_ps,
+            "window": window,
+            "pad": pad,
+            "temperature_K": temperature_K,
+            "volume_nm3": volume_nm3,
+        },
+        "notes": [
+            "σ(ν̃) = β·S_J(ν̃)/(6V) with J = Σ q_a v_a; α·n = σ/(c·ε₀), n taken constant",
+            "classical spectra are the headline; 'harmonic' = classical α·n × βħω/(1−e^{−βħω})",
+            "cross = full − Σ self per block, so full = Σ self + cross holds exactly",
+            "the DC conductivity is the low-ν̃ end of the σ column of 'full'",
+        ],
+    }
+
+
+def _group_atom_indices(system, spec: str) -> np.ndarray:
+    """Atom indices of a VDOS group: a species name, or MOLECULE:ELEMENT[:BONDS] as cli._group."""
+    if spec in system.species:
+        return system.species[spec].atoms.ravel()
+    parts = spec.split(":")
+    bonded = int(parts[2]) if len(parts) > 2 else None
+    idx = system.atoms_where(parts[0], parts[1], bonded=bonded)
+    if not len(idx):
+        raise ValueError(f"vdos group {spec!r} matches no atoms")
+    return idx
+
+
+def spectra_from_h5md(path: Path | str, temperature_K: float, *,
+                      vdos_groups: list[str] | None = None, neutral_only: bool = False,
+                      max_lag_ps: float | None = None, n_blocks: int = 5, window: str = "hann",
+                      pad: int = 4, chunk_frames: int = 5000) -> dict:  # fmt: skip
+    """VDOS and IR of a spec H5MD trajectory, read chunk-wise (io.read_h5md_chunks).
+
+    Per chunk only what the ACFs need is kept: the charge current J(t) per molecule species
+    (frames, 3) for the IR part, and √m·v per VDOS group (frames, atoms_in_group, 3). Memory is
+    driven by the VDOS part: the default `all` group alone is one mass-weighted copy of the
+    velocity series, frames × atoms × 3 × 8 B. Default VDOS groups are `all` plus one per
+    molecule species; `vdos_groups` overrides them (species names or MOLECULE:ELEMENT[:BONDS]).
+    `neutral_only` restricts the current (full and self series) to molecule types with zero net
+    charge; the VDOS groups are unaffected. `max_lag_ps=None` is half the block length. Returns
+    {"ir": ..., "vdos": {group: ...}, "meta": {...}} with the dicts of ir_from_velocities and
+    vdos_from_velocities. A file without velocities raises io's ValueError.
+    """
+    j_parts: dict[str, list[np.ndarray]] | None = None
+    w_parts: dict[str, list[np.ndarray]] = {}
+    times, volumes = [], []
+    for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
+        if j_parts is None:
+            system = chunk.system
+            species = {n: m.atoms.ravel() for n, m in system.species.items()
+                       if not neutral_only or abs(m.charge) < 1e-6}  # fmt: skip
+            if not species:
+                raise ValueError("no molecule species carry the current")
+            if vdos_groups is None:
+                groups = {"all": np.arange(system.n_atoms)}
+                groups.update({n: m.atoms.ravel() for n, m in system.species.items()})
+            else:
+                groups = {g: _group_atom_indices(system, g) for g in vdos_groups}
+            contrib = np.sort(np.concatenate(list(species.values())))
+            j_parts = {"full": [], **{n: [] for n in species}}
+            w_parts = {g: [] for g in groups}
+        v = chunk.velocities_nm_per_ps
+        times.append(chunk.times_ps)
+        volumes.append(chunk.volumes_nm3())
+        q, sqrt_m = system.charges, np.sqrt(system.masses)
+        j_parts["full"].append((v[:, contrib, :] * q[contrib][None, :, None]).sum(axis=1))
+        for name, idx in species.items():
+            j_parts[name].append((v[:, idx, :] * q[idx][None, :, None]).sum(axis=1))
+        for name, idx in groups.items():
+            w_parts[name].append(v[:, idx, :] * sqrt_m[idx][None, :, None])
+    if j_parts is None:
+        raise ValueError(f"{path}: no frames")
+    t = np.concatenate(times)
+    dt_ps = float(np.mean(np.diff(t)))
+    block_ps = (len(t) // n_blocks) * dt_ps
+    if max_lag_ps is None:
+        max_lag_ps = 0.5 * block_ps
+    kw = {"max_lag_ps": max_lag_ps, "n_blocks": n_blocks, "window": window, "pad": pad}
+    volume = float(np.concatenate(volumes).mean())
+    ir = _ir_from_currents(np.concatenate(j_parts["full"]),
+                           {n: np.concatenate(p) for n, p in j_parts.items() if n != "full"},
+                           dt_ps, temperature_K, volume, **kw)  # fmt: skip
+    vdos = {g: _vdos_from_weighted(np.concatenate(p), dt_ps, temperature_K, **kw)
+            for g, p in w_parts.items()}  # fmt: skip
+    meta = {
+        "trajectory": str(path),
+        "temperature_K": temperature_K,
+        "frames": len(t),
+        "dt_ps": dt_ps,
+        "volume_nm3": volume,
+        "neutral_only": neutral_only,
+        "ir_species": [n for n in j_parts if n != "full"],
+        "vdos_groups": list(w_parts),
+        "window": window,
+        "pad": pad,
+        "n_blocks": n_blocks,
+        "block_ps": block_ps,
+        "max_lag_ps": max_lag_ps,
+        "chunk_frames": chunk_frames,
+    }
+    return {"ir": ir, "vdos": vdos, "meta": meta}
+
+
+def _cell(x: float) -> str:
+    return f"{x:.6g}"
+
+
+def write_tables(prefix: Path | str, result: dict) -> list[Path]:
+    """Write <prefix>-ir.tsv and <prefix>-vdos.tsv in the ucmd-table format; returns the paths.
+
+    Long format: one x, one y, one group column, one row per (point, series/group); a `nan` cell
+    has no value. The `# plot:` line names existing columns. The GUI fits and averages nothing,
+    so the classical and harmonic columns are both written, the classical one the headline.
+    """
+    prefix = Path(prefix)
+    meta, ir, vdos = result["meta"], result["ir"], result["vdos"]
+    s = ir["settings"]
+    settings_note = (f"window={s['window']} pad={s['pad']} n_blocks={s['n_blocks']} "
+                     f"block={s['block_ps']:.3g}ps max_lag={s['max_lag_ps']:.3g}ps")  # fmt: skip
+    nu = ir["wavenumber_cm"]
+    header = ["wavenumber_cm", "series", "alpha_n_classical_per_cm",
+              "alpha_n_classical_per_cm_sem", "alpha_n_harmonic_per_cm", "sigma_S_per_m",
+              "sigma_S_per_m_sem"]  # fmt: skip
+    lines = [
+        "# ucmd-table 1",
+        f"# title: IR spectrum, {meta['temperature_K']:g} K",
+        f"# note: {settings_note}",
+        "# note: classical column is the headline; harmonic = x/(1-exp(-x)) quantum correction",
+        "# note: fixed charges, no electronic polarization: band positions are the force "
+        "field's, intensities semi-quantitative",
+        "# note: constrained bonds give no bands; a strong thermostat broadens bands",
+        "# plot: x=wavenumber_cm y=alpha_n_classical_per_cm group=series",
+        "\t".join(header),
+    ]
+    series = [("full", "full")]
+    series += [(f"self:{n}", n) for n in meta["ir_species"]]
+    series += [("cross", "cross")]
+    for label, key in series:
+        cl, hm = ir["classical"][key], ir["harmonic"][key]
+        for k in range(len(nu)):
+            lines.append("\t".join([
+                _cell(nu[k]), label,
+                _cell(cl["alpha_n_per_cm"]["mean"][k]), _cell(cl["alpha_n_per_cm"]["sem"][k]),
+                _cell(hm["alpha_n_per_cm"]["mean"][k]),
+                _cell(cl["sigma_S_per_m"]["mean"][k]), _cell(cl["sigma_S_per_m"]["sem"][k]),
+            ]))  # fmt: skip
+    ir_path = prefix.parent / f"{prefix.name}-ir.tsv"
+    ir_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    nu = next(iter(vdos.values()))["wavenumber_cm"]
+    lines = [
+        "# ucmd-table 1",
+        f"# title: mass-weighted VDOS, {meta['temperature_K']:g} K",
+        f"# note: {settings_note}",
+        "# note: g normalized so that its integral over nu is 3*n_atoms per group "
+        "(classical degrees of freedom)",
+        "# note: constrained bonds give no bands; a strong thermostat broadens bands",
+        "# plot: x=wavenumber_cm y=vdos_per_cm group=group",
+        "\t".join(["wavenumber_cm", "group", "vdos_per_cm", "vdos_per_cm_sem"]),
+    ]
+    for group, res in vdos.items():
+        g = res["vdos_per_cm"]
+        for k in range(len(nu)):
+            row = [_cell(nu[k]), group, _cell(g["mean"][k]), _cell(g["sem"][k])]
+            lines.append("\t".join(row))
+    vdos_path = prefix.parent / f"{prefix.name}-vdos.tsv"
+    vdos_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return [ir_path, vdos_path]

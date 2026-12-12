@@ -10,6 +10,8 @@ AVOGADRO_PER_MOL: Final = 6.02214076e23
 BOLTZMANN_J_PER_K: Final = 1.380649e-23
 ELEMENTARY_CHARGE_C: Final = 1.602176634e-19
 VACUUM_PERMITTIVITY_F_PER_M: Final = 8.8541878128e-12  # CODATA 2018 (measured, not exact)
+SPEED_OF_LIGHT_M_PER_S: Final = 299792458.0
+PLANCK_CONSTANT_J_S: Final = 6.62607015e-34
 
 NM_IN_M: Final = 1e-9
 PS_IN_S: Final = 1e-12
@@ -20,6 +22,9 @@ AMU_IN_G: Final = 1.0 / AVOGADRO_PER_MOL  # 1 amu = 1 g/mol / N_A
 NM3_IN_CM3: Final = 1e-21
 BAR_IN_PA: Final = 1e5
 KJMOL_IN_J: Final = 1e3 / AVOGADRO_PER_MOL  # 1 kJ/mol per particle, in J
+CM_IN_M: Final = 1e-2
+SPEED_OF_LIGHT_CM_PER_PS: Final = SPEED_OF_LIGHT_M_PER_S / CM_IN_M * PS_IN_S  # ν̃ = f / c
+BOHR_IN_NM: Final = 0.0529177210903  # CODATA 2018 bohr radius, nm (Raman model files, A10)
 BOLTZMANN_KJMOL_PER_K: Final = BOLTZMANN_J_PER_K / KJMOL_IN_J
 GAS_CONSTANT_KJ_PER_MOL_K: Final = BOLTZMANN_KJMOL_PER_K
 # ε₀ in spec units, e² / (kJ mol⁻¹ nm): 1/(4πε₀) ≈ 138.935 kJ mol⁻¹ nm e⁻²
