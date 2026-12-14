@@ -175,8 +175,7 @@ def test_sigma_units_by_hand():
     # independent path: J's spectrum straight from the core
     j = (v * q).sum(axis=1)
     n_lag = round(4.0 / DT) + 1
-    _, s_j = cosine_spectrum(autocorrelation(j[:6000] - j[:6000].mean(axis=0), n_lag),
-                             DT, window="none", pad=1)  # fmt: skip
+    _, s_j = cosine_spectrum(autocorrelation(j[:6000], n_lag), DT, window="none", pad=1)
     j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S  # 1 e·nm/ps in C·m/s
     expected = (s_j * j_si**2 * c.PS_IN_S
                 / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
@@ -186,6 +185,21 @@ def test_sigma_units_by_hand():
     assert alpha == pytest.approx(
         expected / (c.SPEED_OF_LIGHT_M_PER_S * c.VACUUM_PERMITTIVITY_F_PER_M) * c.CM_IN_M,
         rel=1e-12)  # fmt: skip
+
+
+def test_the_zero_frequency_weight_of_the_current_is_kept():
+    """UnitcellMD#82: no block mean is subtracted from J, so σ(0) keeps the weight of a slowly
+    varying current. A constant J = (J0, 0, 0) has acf(k) = J0² for every lag, hence
+    S_J(0) = dt·J0²·(2 n_lag − 1) (window none)."""
+    j0, n_lag = 0.3, 101
+    v = np.zeros((4000, 1, 3))
+    v[:, 0, 0] = j0
+    res = ir_from_velocities(v, [1.0], DT, T, V_NM3, max_lag_ps=(n_lag - 1) * DT, n_blocks=2,
+                             window="none", pad=1)  # fmt: skip
+    j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S
+    expected = (DT * j0**2 * (2 * n_lag - 1) * j_si**2 * c.PS_IN_S
+                / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
+    assert res["blocks"]["sigma_S_per_m"]["full"][:, 0] == pytest.approx(expected, rel=1e-12)
 
 
 def test_harmonic_column_is_the_classical_one_times_the_factor():
@@ -342,3 +356,25 @@ def test_missing_velocities_raise_the_io_error(tmp_path: Path):
     _write_h5md(path, None)
     with pytest.raises(ValueError, match="no velocities"):
         spectra_from_h5md(path, T)
+
+
+def test_the_streaming_block_acf_equals_the_in_memory_one():
+    """UnitcellMD#82: the chunk-wise ACF is the one of autocorrelation(x - mean) per block, for
+    chunk sizes that split blocks, for one lag and for lags up to the block length."""
+    from ucmd_analysis.ir_vdos import _block_pieces, _StreamingAcf
+
+    rng = np.random.default_rng(5)
+    n_blocks, size = 3, 400
+    x = rng.normal(size=(n_blocks * size + 17, 7)) + 0.4  # frames past the last block are ignored
+    for n_lag in (1, 2, 60, 400):
+        means = np.stack([x[b * size : (b + 1) * size].mean(axis=0) for b in range(n_blocks)])
+        for chunk in (1, 37, 400, 1217):
+            stream = _StreamingAcf(size, n_lag, means)
+            for lo in range(0, len(x), chunk):
+                part = x[lo : lo + chunk]
+                for b, sel in _block_pieces(lo, len(part), size, n_blocks):
+                    stream.add(b, part[sel])
+            for b in range(n_blocks):
+                block = x[b * size : (b + 1) * size]
+                want = autocorrelation(block - block.mean(axis=0), n_lag)
+                assert stream.acfs()[b] == pytest.approx(want, rel=1e-9, abs=1e-9)

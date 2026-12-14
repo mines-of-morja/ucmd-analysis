@@ -15,8 +15,11 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
 - **Self and cross:** J = Σ_s J_s over molecule species → ⟨JJ⟩ = Σ_s⟨J_sJ_s⟩ + cross terms.
   Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
   series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
-- **Drift:** the per-block mean of √m·v (VDOS) or J (IR) is subtracted before the ACF
-  (thermostat barycentre drift).
+- **Drift:** the per-block mean of √m·v (VDOS) is subtracted before the ACF (thermostat
+  barycentre drift). The charge current J is not: its block mean is part of the σ(0) = κ weight
+  and subtracting it removes about 2τ/T_block of it (review UnitcellMD#82).
+- **Drude packages (spec 0.2.0):** trajectories hold the cores only, with the charges q' of the
+  package, so the IR is a fixed-charge IR; the Drude motion is not in it.
 - **Intensities:** classical headline; the harmonic column multiplies α·n by the core's
   βħω/(1 − e^{−βħω}) (a model assumption). Errors: spectra per contiguous block, mean ± sem.
 """
@@ -82,11 +85,57 @@ def _vdos_from_weighted(weighted: np.ndarray, dt_ps: float, temperature_K: float
                         pad: int) -> dict:  # fmt: skip
     """vdos_from_velocities of an already mass-weighted series (frames, atoms, 3)."""
     n_lag, size = _lag_and_block(weighted.shape[0], dt_ps, max_lag_ps, n_blocks)
+    acfs = np.stack([autocorrelation(weighted[s] - weighted[s].mean(axis=0), n_lag)
+                     for s in blocks(weighted.shape[0], n_blocks)])  # fmt: skip
+    return _vdos_from_acfs(acfs, size, weighted.shape[1], dt_ps, temperature_K,
+                           window=window, pad=pad)  # fmt: skip
 
+
+class _StreamingAcf:
+    """Unbiased ACF of the block-mean-free series, per block, from consecutive chunks.
+
+    Equals `autocorrelation(x - mean, n_lag)` of every block (`means` is that mean). Only the last
+    n_lag − 1 frames of the running block are kept: the cross terms of a chunk with its past are
+    one FFT cross-correlation, summed over the columns in the frequency domain.
+    """
+
+    COLUMNS = 256  # columns per FFT batch: bounds the complex work arrays
+
+    def __init__(self, size: int, n_lag: int, means: np.ndarray) -> None:
+        self.size, self.n_lag, self.means = size, n_lag, means
+        self.sums = np.zeros((len(means), n_lag))
+        self.tail: dict[int, np.ndarray] = {}
+
+    def add(self, block: int, x: np.ndarray) -> None:
+        """The next frames (frames, columns) of `block`; blocks come in order."""
+        keep = self.n_lag - 1
+        y = np.asarray(x, dtype=float) - self.means[block]
+        past = self.tail.get(block)
+        if past is None:
+            past = np.zeros((keep, y.shape[1]))
+        ext = np.concatenate([past, y])
+        new = ext.copy()
+        new[:keep] = 0.0
+        n_fft = 1 << (len(ext) + self.n_lag - 1).bit_length()
+        acc = 0.0
+        for lo in range(0, ext.shape[1], self.COLUMNS):
+            cols = slice(lo, lo + self.COLUMNS)
+            f_ext = np.fft.rfft(ext[:, cols], n=n_fft, axis=0)
+            f_new = np.fft.rfft(new[:, cols], n=n_fft, axis=0)
+            acc = acc + (f_ext.conj() * f_new).sum(axis=1)
+        self.sums[block] += np.fft.irfft(acc, n=n_fft)[: self.n_lag]
+        self.tail[block] = ext[len(ext) - keep :] if keep else ext[:0]
+
+    def acfs(self) -> np.ndarray:
+        return self.sums / (self.size - np.arange(self.n_lag))
+
+
+def _vdos_from_acfs(acfs: np.ndarray, size: int, n_atoms: int, dt_ps: float,
+                    temperature_K: float, *, window: str, pad: int) -> dict:  # fmt: skip
+    """VDOS dict from the per-block ACFs C(k) = Σ_a m_a ⟨v_a(0)·v_a(k)⟩, shape (blocks, lags)."""
+    n_blocks, n_lag = acfs.shape
     per = []
-    for s in blocks(weighted.shape[0], n_blocks):
-        x = weighted[s]
-        acf = autocorrelation(x - x.mean(axis=0), n_lag)
+    for acf in acfs:
         nu, spectrum = cosine_spectrum(acf, dt_ps, window=window, pad=pad)
         per.append(spectrum)
     kt = c.BOLTZMANN_J_PER_K * temperature_K / c.KJMOL_IN_J  # amu·nm²/ps²
@@ -104,7 +153,7 @@ def _vdos_from_weighted(weighted: np.ndarray, dt_ps: float, temperature_K: float
             "window": window,
             "pad": pad,
             "temperature_K": temperature_K,
-            "n_atoms": weighted.shape[1],
+            "n_atoms": n_atoms,
         },
         "notes": [
             "g(ν̃) = 2c·S(ν̃)/(k_B T) of C(t) = Σ_a m_a⟨v_a(0)·v_a(t)⟩; ∫g dν̃ = 3·n_atoms",
@@ -151,8 +200,7 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
     for s in blocks(len(j_full), n_blocks):
         per_block = {}
         for name, j in currents.items():
-            jb = j[s]
-            acf = autocorrelation(jb - jb.mean(axis=0), n_lag)
+            acf = autocorrelation(j[s], n_lag)  # no mean subtracted: it would halve σ(0)
             nu, per_block[name] = cosine_spectrum(acf, dt_ps, window=window, pad=pad)
         per_block["cross"] = per_block["full"] - sum(per_block[name] for name in j_species)
         for name in names:
@@ -211,16 +259,33 @@ def _group_atom_indices(system, spec: str) -> np.ndarray:
     return idx
 
 
+def _frame_count(path: Path | str) -> int:
+    import h5py
+
+    with h5py.File(path, "r") as fh:
+        return int(fh["particles/all/position/step"].shape[0])
+
+
+def _block_pieces(offset: int, n: int, size: int, n_blocks: int) -> list[tuple[int, slice]]:
+    """(block, slice of the chunk) for the frames [offset, offset + n) that lie in a block."""
+    out = []
+    for b in range(n_blocks):
+        lo, hi = max(b * size, offset), min((b + 1) * size, offset + n)
+        if lo < hi:
+            out.append((b, slice(lo - offset, hi - offset)))
+    return out
+
+
 def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                       vdos_groups: list[str] | None = None, neutral_only: bool = False,
                       max_lag_ps: float | None = None, n_blocks: int = 5, window: str = "hann",
                       pad: int = 4, chunk_frames: int = 5000) -> dict:  # fmt: skip
     """VDOS and IR of a spec H5MD trajectory, read chunk-wise (io.read_h5md_chunks).
 
-    Per chunk only what the ACFs need is kept: the charge current J(t) per molecule species
-    (frames, 3) for the IR part, and √m·v per VDOS group (frames, atoms_in_group, 3). Memory is
-    driven by the VDOS part: the default `all` group alone is one mass-weighted copy of the
-    velocity series, frames × atoms × 3 × 8 B. Default VDOS groups are `all` plus one per
+    Two passes over the file. Pass 1 keeps the charge current J(t) per molecule species (frames,
+    3) for the IR part, and the block means of √m·v per VDOS group. Pass 2 builds the VDOS ACF of
+    every block from the chunks (`_StreamingAcf`): per group only the last n_lag − 1 frames of the
+    running block are held, never the whole series. Default VDOS groups are `all` plus one per
     molecule species; `vdos_groups` overrides them (species names or MOLECULE:ELEMENT[:BONDS]).
     `neutral_only` restricts the current (full and self series) to molecule types with zero net
     charge; the VDOS groups are unaffected. `max_lag_ps=None` is half the block length. Returns
@@ -228,8 +293,11 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
     vdos_from_velocities. A file without velocities raises io's ValueError.
     """
     j_parts: dict[str, list[np.ndarray]] | None = None
-    w_parts: dict[str, list[np.ndarray]] = {}
+    sums: dict[str, np.ndarray] = {}
     times, volumes = [], []
+    n_frames = _frame_count(path)
+    size = n_frames // n_blocks
+    offset = 0
     for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
         if j_parts is None:
             system = chunk.system
@@ -244,7 +312,7 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                 groups = {g: _group_atom_indices(system, g) for g in vdos_groups}
             contrib = np.sort(np.concatenate(list(species.values())))
             j_parts = {"full": [], **{n: [] for n in species}}
-            w_parts = {g: [] for g in groups}
+            sums = {g: np.zeros((n_blocks, 3 * len(idx))) for g, idx in groups.items()}
         v = chunk.velocities_nm_per_ps
         times.append(chunk.times_ps)
         volumes.append(chunk.volumes_nm3())
@@ -253,7 +321,10 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
         for name, idx in species.items():
             j_parts[name].append((v[:, idx, :] * q[idx][None, :, None]).sum(axis=1))
         for name, idx in groups.items():
-            w_parts[name].append(v[:, idx, :] * sqrt_m[idx][None, :, None])
+            w = (v[:, idx, :] * sqrt_m[idx][None, :, None]).reshape(len(v), -1)
+            for b, sel in _block_pieces(offset, len(v), size, n_blocks):
+                sums[name][b] += w[sel].sum(axis=0)
+        offset += len(v)
     if j_parts is None:
         raise ValueError(f"{path}: no frames")
     t = np.concatenate(times)
@@ -266,8 +337,19 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
     ir = _ir_from_currents(np.concatenate(j_parts["full"]),
                            {n: np.concatenate(p) for n, p in j_parts.items() if n != "full"},
                            dt_ps, temperature_K, volume, **kw)  # fmt: skip
-    vdos = {g: _vdos_from_weighted(np.concatenate(p), dt_ps, temperature_K, **kw)
-            for g, p in w_parts.items()}  # fmt: skip
+    n_lag, size = _lag_and_block(len(t), dt_ps, max_lag_ps, n_blocks)
+    streams = {g: _StreamingAcf(size, n_lag, s / size) for g, s in sums.items()}
+    offset = 0
+    for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
+        v, sqrt_m = chunk.velocities_nm_per_ps, np.sqrt(system.masses)
+        for name, idx in groups.items():
+            w = (v[:, idx, :] * sqrt_m[idx][None, :, None]).reshape(len(v), -1)
+            for b, sel in _block_pieces(offset, len(v), size, n_blocks):
+                streams[name].add(b, w[sel])
+        offset += len(v)
+    vdos = {g: _vdos_from_acfs(s.acfs(), size, len(groups[g]), dt_ps, temperature_K,
+                               window=window, pad=pad)
+            for g, s in streams.items()}  # fmt: skip
     meta = {
         "trajectory": str(path),
         "temperature_K": temperature_K,
@@ -276,7 +358,7 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
         "volume_nm3": volume,
         "neutral_only": neutral_only,
         "ir_species": [n for n in j_parts if n != "full"],
-        "vdos_groups": list(w_parts),
+        "vdos_groups": list(groups),
         "window": window,
         "pad": pad,
         "n_blocks": n_blocks,
