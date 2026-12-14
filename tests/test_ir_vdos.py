@@ -356,3 +356,25 @@ def test_missing_velocities_raise_the_io_error(tmp_path: Path):
     _write_h5md(path, None)
     with pytest.raises(ValueError, match="no velocities"):
         spectra_from_h5md(path, T)
+
+
+def test_the_streaming_block_acf_equals_the_in_memory_one():
+    """UnitcellMD#82: the chunk-wise ACF is the one of autocorrelation(x - mean) per block, for
+    chunk sizes that split blocks, for one lag and for lags up to the block length."""
+    from ucmd_analysis.ir_vdos import _block_pieces, _StreamingAcf
+
+    rng = np.random.default_rng(5)
+    n_blocks, size = 3, 400
+    x = rng.normal(size=(n_blocks * size + 17, 7)) + 0.4  # frames past the last block are ignored
+    for n_lag in (1, 2, 60, 400):
+        means = np.stack([x[b * size : (b + 1) * size].mean(axis=0) for b in range(n_blocks)])
+        for chunk in (1, 37, 400, 1217):
+            stream = _StreamingAcf(size, n_lag, means)
+            for lo in range(0, len(x), chunk):
+                part = x[lo : lo + chunk]
+                for b, sel in _block_pieces(lo, len(part), size, n_blocks):
+                    stream.add(b, part[sel])
+            for b in range(n_blocks):
+                block = x[b * size : (b + 1) * size]
+                want = autocorrelation(block - block.mean(axis=0), n_lag)
+                assert stream.acfs()[b] == pytest.approx(want, rel=1e-9, abs=1e-9)
