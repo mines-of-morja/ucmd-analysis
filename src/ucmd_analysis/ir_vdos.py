@@ -15,8 +15,11 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
 - **Self and cross:** J = Σ_s J_s over molecule species → ⟨JJ⟩ = Σ_s⟨J_sJ_s⟩ + cross terms.
   Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
   series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
-- **Drift:** the per-block mean of √m·v (VDOS) or J (IR) is subtracted before the ACF
-  (thermostat barycentre drift).
+- **Drift:** the per-block mean of √m·v (VDOS) is subtracted before the ACF (thermostat
+  barycentre drift). The charge current J is not: its block mean is part of the σ(0) = κ weight
+  and subtracting it removes about 2τ/T_block of it (review UnitcellMD#82).
+- **Drude packages (spec 0.2.0):** trajectories hold the cores only, with the charges q' of the
+  package, so the IR is a fixed-charge IR; the Drude motion is not in it.
 - **Intensities:** classical headline; the harmonic column multiplies α·n by the core's
   βħω/(1 − e^{−βħω}) (a model assumption). Errors: spectra per contiguous block, mean ± sem.
 """
@@ -151,8 +154,7 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
     for s in blocks(len(j_full), n_blocks):
         per_block = {}
         for name, j in currents.items():
-            jb = j[s]
-            acf = autocorrelation(jb - jb.mean(axis=0), n_lag)
+            acf = autocorrelation(j[s], n_lag)  # no mean subtracted: it would halve σ(0)
             nu, per_block[name] = cosine_spectrum(acf, dt_ps, window=window, pad=pad)
         per_block["cross"] = per_block["full"] - sum(per_block[name] for name in j_species)
         for name in names:
