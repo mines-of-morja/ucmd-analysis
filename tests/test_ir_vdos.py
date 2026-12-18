@@ -202,16 +202,39 @@ def test_the_zero_frequency_weight_of_the_current_is_kept():
     assert res["blocks"]["sigma_S_per_m"]["full"][:, 0] == pytest.approx(expected, rel=1e-12)
 
 
-def test_harmonic_column_is_the_classical_one_times_the_factor():
+def test_ir_harmonic_column_equals_the_classical_one():
+    """UnitcellMD#82 (author's review of A9): the quantum α·n is ω(1 − e^{−x})/(6ħcε₀V)·G_qm(ω),
+    x = βħω. With the harmonic correction G_qm = x/(1 − e^{−x})·G_cl it becomes
+    β ω² G_cl/(6cε₀V) = β S_J/(6cε₀V), the classical column itself. The factor must not be
+    applied a second time (it is not 1 here: at 1000 cm⁻¹ and 298 K it is 4.86)."""
     rng = np.random.default_rng(11)
     v = rng.normal(0, 0.3, (6000, 4, 3))
     res = ir_from_velocities(v, [0.5, 0.5, -0.6, -0.4], DT, T, V_NM3,
                              max_lag_ps=2.0, n_blocks=2)  # fmt: skip
-    qc = harmonic_correction(res["wavenumber_cm"], T)
+    assert harmonic_correction(np.array([1000.0]), T)[0] == pytest.approx(4.8647, abs=1e-3)
     for name in ("full", "cross"):
         classical = res["classical"][name]["alpha_n_per_cm"]["mean"]
         harmonic = res["harmonic"][name]["alpha_n_per_cm"]["mean"]
-        assert harmonic == pytest.approx(classical * qc, rel=1e-12, abs=1e-15)
+        assert harmonic == pytest.approx(classical, rel=1e-12, abs=1e-15)
+
+
+def test_ir_classical_column_is_the_harmonic_quantum_line_shape():
+    """The same identity from the other side: build the quantum α·n from the classical S_J with
+    the exact prefactor ω(1 − e^{−βħω})/ħ and G_qm = Q·G_cl, and compare with the column."""
+    rng = np.random.default_rng(12)
+    v = rng.normal(0, 0.3, (6000, 3, 3))
+    res = ir_from_velocities(v, [0.5, -0.2, -0.3], DT, T, V_NM3, max_lag_ps=2.0,
+                             n_blocks=2)  # fmt: skip
+    nu = res["wavenumber_cm"][1:]
+    omega = 2 * np.pi * nu * c.SPEED_OF_LIGHT_CM_PER_PS / c.PS_IN_S  # rad/s
+    hbar = c.PLANCK_CONSTANT_J_S / (2 * np.pi)
+    beta = 1.0 / (c.BOLTZMANN_J_PER_K * T)
+    x = beta * hbar * omega
+    # α·n_cl = β ω² G_cl/(6cε₀V) → G_cl/(6cε₀V) = α·n_cl/(β ω²)
+    g_cl = res["classical"]["full"]["alpha_n_per_cm"]["mean"][1:] / (beta * omega**2)
+    quantum = omega * -np.expm1(-x) / hbar * harmonic_correction(nu, T) * g_cl
+    harmonic = res["harmonic"]["full"]["alpha_n_per_cm"]["mean"][1:]
+    assert harmonic == pytest.approx(quantum, rel=1e-9, abs=1e-15)
 
 
 def test_refusals():
@@ -378,3 +401,25 @@ def test_the_streaming_block_acf_equals_the_in_memory_one():
                 block = x[b * size : (b + 1) * size]
                 want = autocorrelation(block - block.mean(axis=0), n_lag)
                 assert stream.acfs()[b] == pytest.approx(want, rel=1e-9, abs=1e-9)
+
+
+def test_the_streaming_acf_holds_one_tail_and_no_full_width_copy():
+    """UnitcellMD#82 (VDOS memory, A9 §8 < 4 GB): the stream keeps one (n_lag − 1)-frame tail,
+    reused across blocks, and adding a chunk allocates far less than a copy of the chunk."""
+    import tracemalloc
+
+    from ucmd_analysis.ir_vdos import _StreamingAcf
+
+    rng = np.random.default_rng(6)
+    n_lag, size, cols = 200, 2000, 6000  # a 96 MB chunk; the FFT batches need ~35 MB
+    x = rng.normal(size=(size, cols))
+    stream = _StreamingAcf(size, n_lag, np.zeros((3, cols)))
+    tracemalloc.start()
+    for b in range(3):
+        stream.add(b, x)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert stream.tail.shape == (n_lag - 1, cols)
+    assert peak < 0.5 * x.nbytes, f"peak {peak / 1e6:.0f} MB for a {x.nbytes / 1e6:.0f} MB chunk"
+    with pytest.raises(ValueError, match="in order"):
+        stream.add(0, x[:10])
