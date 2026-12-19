@@ -198,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     spc.add_argument("--n-blocks", type=int, default=5)
     spc.add_argument("--max-lag-ps", type=float, default=None,
                      help="default: half the block length")  # fmt: skip
-    spc.add_argument("--chunk-frames", type=int, default=5000)
+    spc.add_argument("--chunk-frames", type=int, default=1000,
+                     help="frames read at a time; results do not depend on it")  # fmt: skip
     spc.add_argument("--out-prefix", help="writes <prefix>-ir.tsv and <prefix>-vdos.tsv")
     for p in (t, df, r, d, cl, sh, rs, di, gk, td, sm):
         p.add_argument("trajectory")
