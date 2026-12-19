@@ -202,25 +202,23 @@ def test_the_zero_frequency_weight_of_the_current_is_kept():
     assert res["blocks"]["sigma_S_per_m"]["full"][:, 0] == pytest.approx(expected, rel=1e-12)
 
 
-def test_ir_harmonic_column_equals_the_classical_one():
-    """UnitcellMD#82 (author's review of A9): the quantum α·n is ω(1 − e^{−x})/(6ħcε₀V)·G_qm(ω),
-    x = βħω. With the harmonic correction G_qm = x/(1 − e^{−x})·G_cl it becomes
-    β ω² G_cl/(6cε₀V) = β S_J/(6cε₀V), the classical column itself. The factor must not be
-    applied a second time (it is not 1 here: at 1000 cm⁻¹ and 298 K it is 4.86)."""
+def test_ir_has_one_intensity_column():
+    """UnitcellMD#82, decided 2026-12-19: no separate harmonic α·n. The classical one already is the
+    harmonic-corrected one (next test), and a second, identical column invites reading two."""
     rng = np.random.default_rng(11)
     v = rng.normal(0, 0.3, (6000, 4, 3))
     res = ir_from_velocities(v, [0.5, 0.5, -0.6, -0.4], DT, T, V_NM3,
                              max_lag_ps=2.0, n_blocks=2)  # fmt: skip
-    assert harmonic_correction(np.array([1000.0]), T)[0] == pytest.approx(4.8647, abs=1e-3)
-    for name in ("full", "cross"):
-        classical = res["classical"][name]["alpha_n_per_cm"]["mean"]
-        harmonic = res["harmonic"][name]["alpha_n_per_cm"]["mean"]
-        assert harmonic == pytest.approx(classical, rel=1e-12, abs=1e-15)
+    assert "harmonic" not in res
+    assert set(res["classical"]["full"]) == {"sigma_S_per_m", "alpha_n_per_cm"}
+    assert any("harmonic-corrected" in note for note in res["notes"])
 
 
 def test_ir_classical_column_is_the_harmonic_quantum_line_shape():
-    """The same identity from the other side: build the quantum α·n from the classical S_J with
-    the exact prefactor ω(1 − e^{−βħω})/ħ and G_qm = Q·G_cl, and compare with the column."""
+    """UnitcellMD#82 (author's review of A9): the quantum α·n is ω(1 − e^{−x})/(6ħcε₀V)·G_qm(ω),
+    x = βħω. With the harmonic correction G_qm = x/(1 − e^{−x})·G_cl it is the classical column
+    itself, so the factor (4.86 at 1000 cm⁻¹ and 298 K) must not be applied to it again."""
+    assert harmonic_correction(np.array([1000.0]), T)[0] == pytest.approx(4.8647, abs=1e-3)
     rng = np.random.default_rng(12)
     v = rng.normal(0, 0.3, (6000, 3, 3))
     res = ir_from_velocities(v, [0.5, -0.2, -0.3], DT, T, V_NM3, max_lag_ps=2.0,
@@ -233,8 +231,8 @@ def test_ir_classical_column_is_the_harmonic_quantum_line_shape():
     # α·n_cl = β ω² G_cl/(6cε₀V) → G_cl/(6cε₀V) = α·n_cl/(β ω²)
     g_cl = res["classical"]["full"]["alpha_n_per_cm"]["mean"][1:] / (beta * omega**2)
     quantum = omega * -np.expm1(-x) / hbar * harmonic_correction(nu, T) * g_cl
-    harmonic = res["harmonic"]["full"]["alpha_n_per_cm"]["mean"][1:]
-    assert harmonic == pytest.approx(quantum, rel=1e-9, abs=1e-15)
+    classical = res["classical"]["full"]["alpha_n_per_cm"]["mean"][1:]
+    assert classical == pytest.approx(quantum, rel=1e-9, abs=1e-15)
 
 
 def test_refusals():
@@ -370,6 +368,7 @@ def test_cli_spectra_writes_both_tables(h5md_velocities, tmp_path, capsys):
         assert f"x=wavenumber_cm y={ycol} group={gcol}" in plot
         header = next(line for line in lines if not line.startswith("#")).split("\t")
         assert {"wavenumber_cm", ycol, gcol} <= set(header)
+        assert not any("harmonic" in name for name in header)  # one IR column (UnitcellMD#82)
         body = [line for line in lines if not line.startswith("#")][1:]
         assert body and all(len(line.split("\t")) == len(header) for line in body)
 

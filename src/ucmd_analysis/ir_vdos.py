@@ -26,10 +26,10 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
 - **Intensities:** classical headline. The exact quantum line shape is
   α·n = ω(1 − e^{−βħω})/(6ħcε₀V)·∫⟨MM⟩_qm e^{−iωt} dt; the harmonic correction
   ⟨MM⟩_qm(ω) ≈ βħω/(1 − e^{−βħω})·⟨MM⟩_cl(ω) turns it into β ω²⟨MM⟩_cl/(6cε₀V), the classical
-  expression used here. So for the IR the harmonic column equals the classical one; multiplying
-  by the factor again would count it twice (review UnitcellMD#82). Raman keeps the factor
-  (its cross section has no ω(1 − e^{−βħω}) prefactor). Errors: spectra per contiguous block,
-  mean ± sem.
+  expression used here. So the IR has one column, classical = harmonic-corrected; multiplying by
+  the factor again would count it twice (UnitcellMD#82, decided 2026-12-19). Raman keeps two
+  columns (its cross section has no ω(1 − e^{−βħω}) prefactor).
+  Errors: spectra per contiguous block, mean ± sem.
 """
 
 from __future__ import annotations
@@ -228,8 +228,6 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
     to_alpha_n = to_sigma / (c.SPEED_OF_LIGHT_M_PER_S * c.VACUUM_PERMITTIVITY_F_PER_M) * c.CM_IN_M
     sigma = {name: np.stack(s_j[name]) * to_sigma for name in names}
     alpha_n = {name: np.stack(s_j[name]) * to_alpha_n for name in names}
-    # β ω²⟨MM⟩_cl already is the harmonic-corrected quantum α·n (module docstring): the harmonic
-    # column is the classical one, not classical × βħω/(1 − e^{−βħω}) (UnitcellMD#82).
 
     return {
         "wavenumber_cm": nu,
@@ -240,7 +238,6 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
             }
             for name in names
         },
-        "harmonic": {name: {"alpha_n_per_cm": _summary(alpha_n[name], n_blocks)} for name in names},
         "blocks": {"sigma_S_per_m": sigma, "alpha_n_per_cm": alpha_n},  # classical
         "settings": {
             "dt_ps": dt_ps,
@@ -254,8 +251,8 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
         },
         "notes": [
             "σ(ν̃) = β·S_J(ν̃)/(6V) with J = Σ q_a v_a; α·n = σ/(c·ε₀), n taken constant",
-            "classical spectra are the headline; 'harmonic' = classical: β ω²⟨MM⟩_cl already is "
-            "the harmonic-corrected quantum α·n (factor βħω/(1−e^{−βħω}) not applied twice)",
+            "one intensity, classical = harmonic-corrected: β ω²⟨MM⟩_cl already is the quantum α·n "
+            "in the harmonic approximation (factor βħω/(1−e^{−βħω}) not applied twice)",
             "cross = full − Σ self per block, so full = Σ self + cross holds exactly",
             "the DC conductivity is the low-ν̃ end of the σ column of 'full'",
         ],
@@ -394,8 +391,8 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
     """Write <prefix>-ir.tsv and <prefix>-vdos.tsv in the ucmd-table format; returns the paths.
 
     Long format: one x, one y, one group column, one row per (point, series/group); a `nan` cell
-    has no value. The `# plot:` line names existing columns. The GUI fits and averages nothing,
-    so the classical and harmonic columns are both written, the classical one the headline.
+    has no value. The `# plot:` line names existing columns. The GUI fits and averages nothing.
+    The IR has one α·n column: classical = harmonic-corrected (module docstring).
     """
     prefix = Path(prefix)
     meta, ir, vdos = result["meta"], result["ir"], result["vdos"]
@@ -404,14 +401,13 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
                      f"block={s['block_ps']:.3g}ps max_lag={s['max_lag_ps']:.3g}ps")  # fmt: skip
     nu = ir["wavenumber_cm"]
     header = ["wavenumber_cm", "series", "alpha_n_classical_per_cm",
-              "alpha_n_classical_per_cm_sem", "alpha_n_harmonic_per_cm", "sigma_S_per_m",
-              "sigma_S_per_m_sem"]  # fmt: skip
+              "alpha_n_classical_per_cm_sem", "sigma_S_per_m", "sigma_S_per_m_sem"]  # fmt: skip
     lines = [
         "# ucmd-table 1",
         f"# title: IR spectrum, {meta['temperature_K']:g} K",
         f"# note: {settings_note}",
-        "# note: classical column is the headline; for the IR the harmonic (x/(1-exp(-x))) "
-        "corrected column equals it: beta*w^2*<MM>_cl already is the harmonic-corrected result",
+        "# note: one intensity, classical = harmonic-corrected: beta*w^2*<MM>_cl already is the "
+        "quantum result in the harmonic approximation; do not multiply by x/(1-exp(-x))",
         "# note: fixed charges, no electronic polarization: band positions are the force "
         "field's, intensities semi-quantitative",
         "# note: constrained bonds give no bands; a strong thermostat broadens bands",
@@ -422,12 +418,11 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
     series += [(f"self:{n}", n) for n in meta["ir_species"]]
     series += [("cross", "cross")]
     for label, key in series:
-        cl, hm = ir["classical"][key], ir["harmonic"][key]
+        cl = ir["classical"][key]
         for k in range(len(nu)):
             lines.append("\t".join([
                 _cell(nu[k]), label,
                 _cell(cl["alpha_n_per_cm"]["mean"][k]), _cell(cl["alpha_n_per_cm"]["sem"][k]),
-                _cell(hm["alpha_n_per_cm"]["mean"][k]),
                 _cell(cl["sigma_S_per_m"]["mean"][k]), _cell(cl["sigma_S_per_m"]["sem"][k]),
             ]))  # fmt: skip
     ir_path = prefix.parent / f"{prefix.name}-ir.tsv"
