@@ -16,12 +16,20 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
   Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
   series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
 - **Drift:** the per-block mean of √m·v (VDOS) is subtracted before the ACF (thermostat
-  barycentre drift). The charge current J is not: its block mean is part of the σ(0) = κ weight
-  and subtracting it removes about 2τ/T_block of it (review UnitcellMD#82).
+  barycentre drift). The charge current J is not: subtracting the block mean shifts the
+  unbiased ACF by about −S_J(0)/T_block at every lag, so σ(0) loses the fraction
+  Σ_k w_k·dt/T_block of the two-sided lag window w — one half for Hann with max lag = half a
+  block, all of it with no window — whatever the correlation time (review UnitcellMD#82). A
+  neutral system's J does not see the centre-of-mass drift (Σ q_a = 0).
 - **Drude packages (spec 0.2.0):** trajectories hold the cores only, with the charges q' of the
   package, so the IR is a fixed-charge IR; the Drude motion is not in it.
-- **Intensities:** classical headline; the harmonic column multiplies α·n by the core's
-  βħω/(1 − e^{−βħω}) (a model assumption). Errors: spectra per contiguous block, mean ± sem.
+- **Intensities:** classical headline. The exact quantum line shape is
+  α·n = ω(1 − e^{−βħω})/(6ħcε₀V)·∫⟨MM⟩_qm e^{−iωt} dt; the harmonic correction
+  ⟨MM⟩_qm(ω) ≈ βħω/(1 − e^{−βħω})·⟨MM⟩_cl(ω) turns it into β ω²⟨MM⟩_cl/(6cε₀V), the classical
+  expression used here. So the IR has one column, classical = harmonic-corrected; multiplying by
+  the factor again would count it twice (UnitcellMD#82, decided 2026-12-19). Raman keeps two
+  columns (its cross section has no ω(1 − e^{−βħω}) prefactor).
+  Errors: spectra per contiguous block, mean ± sem.
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ import numpy as np
 
 from . import constants as c
 from .io import read_h5md_chunks
-from .spectra import autocorrelation, cosine_spectrum, harmonic_correction
+from .spectra import autocorrelation, cosine_spectrum
 from .uncertainty import blocks
 
 
@@ -95,8 +103,10 @@ class _StreamingAcf:
     """Unbiased ACF of the block-mean-free series, per block, from consecutive chunks.
 
     Equals `autocorrelation(x - mean, n_lag)` of every block (`means` is that mean). Only the last
-    n_lag − 1 frames of the running block are kept: the cross terms of a chunk with its past are
-    one FFT cross-correlation, summed over the columns in the frequency domain.
+    n_lag − 1 frames of the running block are kept, in one array that is reused from block to
+    block: the cross terms of a chunk with its past are one FFT cross-correlation, summed over the
+    columns in the frequency domain. Everything else is built per batch of COLUMNS columns, so a
+    chunk is never copied at full width (proposed patch for UnitcellMD#82: the note's < 4 GB).
     """
 
     COLUMNS = 256  # columns per FFT batch: bounds the complex work arrays
@@ -104,27 +114,32 @@ class _StreamingAcf:
     def __init__(self, size: int, n_lag: int, means: np.ndarray) -> None:
         self.size, self.n_lag, self.means = size, n_lag, means
         self.sums = np.zeros((len(means), n_lag))
-        self.tail: dict[int, np.ndarray] = {}
+        self.tail = np.zeros((n_lag - 1, means.shape[1]))  # last n_lag − 1 frames, mean-free
+        self.block = -1  # the block the tail belongs to
 
     def add(self, block: int, x: np.ndarray) -> None:
         """The next frames (frames, columns) of `block`; blocks come in order."""
+        if block < self.block:
+            raise ValueError(f"block {block} after block {self.block}: blocks come in order")
+        if block != self.block:  # a new block starts with no past
+            self.tail[:] = 0.0
+            self.block = block
         keep = self.n_lag - 1
-        y = np.asarray(x, dtype=float) - self.means[block]
-        past = self.tail.get(block)
-        if past is None:
-            past = np.zeros((keep, y.shape[1]))
-        ext = np.concatenate([past, y])
-        new = ext.copy()
-        new[:keep] = 0.0
-        n_fft = 1 << (len(ext) + self.n_lag - 1).bit_length()
+        x = np.asarray(x, dtype=float)
+        n = len(x)
+        n_fft = 1 << (keep + n + self.n_lag - 1).bit_length()
         acc = 0.0
-        for lo in range(0, ext.shape[1], self.COLUMNS):
+        for lo in range(0, x.shape[1], self.COLUMNS):
             cols = slice(lo, lo + self.COLUMNS)
-            f_ext = np.fft.rfft(ext[:, cols], n=n_fft, axis=0)
-            f_new = np.fft.rfft(new[:, cols], n=n_fft, axis=0)
+            ext = np.concatenate([self.tail[:, cols], x[:, cols] - self.means[block, cols]])
+            new = np.zeros_like(ext)
+            new[keep:] = ext[keep:]
+            f_ext = np.fft.rfft(ext, n=n_fft, axis=0)
+            f_new = np.fft.rfft(new, n=n_fft, axis=0)
             acc = acc + (f_ext.conj() * f_new).sum(axis=1)
+            if keep:
+                self.tail[:, cols] = ext[n:]  # batches are disjoint columns: safe in place
         self.sums[block] += np.fft.irfft(acc, n=n_fft)[: self.n_lag]
-        self.tail[block] = ext[len(ext) - keep :] if keep else ext[:0]
 
     def acfs(self) -> np.ndarray:
         return self.sums / (self.size - np.arange(self.n_lag))
@@ -213,7 +228,6 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
     to_alpha_n = to_sigma / (c.SPEED_OF_LIGHT_M_PER_S * c.VACUUM_PERMITTIVITY_F_PER_M) * c.CM_IN_M
     sigma = {name: np.stack(s_j[name]) * to_sigma for name in names}
     alpha_n = {name: np.stack(s_j[name]) * to_alpha_n for name in names}
-    qc = harmonic_correction(nu, temperature_K)
 
     return {
         "wavenumber_cm": nu,
@@ -223,9 +237,6 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
                 "alpha_n_per_cm": _summary(alpha_n[name], n_blocks),
             }
             for name in names
-        },
-        "harmonic": {
-            name: {"alpha_n_per_cm": _summary(alpha_n[name] * qc, n_blocks)} for name in names
         },
         "blocks": {"sigma_S_per_m": sigma, "alpha_n_per_cm": alpha_n},  # classical
         "settings": {
@@ -240,7 +251,8 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
         },
         "notes": [
             "σ(ν̃) = β·S_J(ν̃)/(6V) with J = Σ q_a v_a; α·n = σ/(c·ε₀), n taken constant",
-            "classical spectra are the headline; 'harmonic' = classical α·n × βħω/(1−e^{−βħω})",
+            "one intensity, classical = harmonic-corrected: β ω²⟨MM⟩_cl already is the quantum α·n "
+            "in the harmonic approximation (factor βħω/(1−e^{−βħω}) not applied twice)",
             "cross = full − Σ self per block, so full = Σ self + cross holds exactly",
             "the DC conductivity is the low-ν̃ end of the σ column of 'full'",
         ],
@@ -279,13 +291,15 @@ def _block_pieces(offset: int, n: int, size: int, n_blocks: int) -> list[tuple[i
 def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                       vdos_groups: list[str] | None = None, neutral_only: bool = False,
                       max_lag_ps: float | None = None, n_blocks: int = 5, window: str = "hann",
-                      pad: int = 4, chunk_frames: int = 5000) -> dict:  # fmt: skip
+                      pad: int = 4, chunk_frames: int = 1000) -> dict:  # fmt: skip
     """VDOS and IR of a spec H5MD trajectory, read chunk-wise (io.read_h5md_chunks).
 
     Two passes over the file. Pass 1 keeps the charge current J(t) per molecule species (frames,
     3) for the IR part, and the block means of √m·v per VDOS group. Pass 2 builds the VDOS ACF of
     every block from the chunks (`_StreamingAcf`): per group only the last n_lag − 1 frames of the
-    running block are held, never the whole series. Default VDOS groups are `all` plus one per
+    running block are held, never the whole series; the peak memory is about six chunk arrays
+    (chunk_frames × atoms × 3 × 8 B; positions are read too) plus one (n_lag − 1)-frame tail per
+    VDOS group. Default VDOS groups are `all` plus one per
     molecule species; `vdos_groups` overrides them (species names or MOLECULE:ELEMENT[:BONDS]).
     `neutral_only` restricts the current (full and self series) to molecule types with zero net
     charge; the VDOS groups are unaffected. `max_lag_ps=None` is half the block length. Returns
@@ -377,8 +391,8 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
     """Write <prefix>-ir.tsv and <prefix>-vdos.tsv in the ucmd-table format; returns the paths.
 
     Long format: one x, one y, one group column, one row per (point, series/group); a `nan` cell
-    has no value. The `# plot:` line names existing columns. The GUI fits and averages nothing,
-    so the classical and harmonic columns are both written, the classical one the headline.
+    has no value. The `# plot:` line names existing columns. The GUI fits and averages nothing.
+    The IR has one α·n column: classical = harmonic-corrected (module docstring).
     """
     prefix = Path(prefix)
     meta, ir, vdos = result["meta"], result["ir"], result["vdos"]
@@ -387,13 +401,13 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
                      f"block={s['block_ps']:.3g}ps max_lag={s['max_lag_ps']:.3g}ps")  # fmt: skip
     nu = ir["wavenumber_cm"]
     header = ["wavenumber_cm", "series", "alpha_n_classical_per_cm",
-              "alpha_n_classical_per_cm_sem", "alpha_n_harmonic_per_cm", "sigma_S_per_m",
-              "sigma_S_per_m_sem"]  # fmt: skip
+              "alpha_n_classical_per_cm_sem", "sigma_S_per_m", "sigma_S_per_m_sem"]  # fmt: skip
     lines = [
         "# ucmd-table 1",
         f"# title: IR spectrum, {meta['temperature_K']:g} K",
         f"# note: {settings_note}",
-        "# note: classical column is the headline; harmonic = x/(1-exp(-x)) quantum correction",
+        "# note: one intensity, classical = harmonic-corrected: beta*w^2*<MM>_cl already is the "
+        "quantum result in the harmonic approximation; do not multiply by x/(1-exp(-x))",
         "# note: fixed charges, no electronic polarization: band positions are the force "
         "field's, intensities semi-quantitative",
         "# note: constrained bonds give no bands; a strong thermostat broadens bands",
@@ -404,12 +418,11 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
     series += [(f"self:{n}", n) for n in meta["ir_species"]]
     series += [("cross", "cross")]
     for label, key in series:
-        cl, hm = ir["classical"][key], ir["harmonic"][key]
+        cl = ir["classical"][key]
         for k in range(len(nu)):
             lines.append("\t".join([
                 _cell(nu[k]), label,
                 _cell(cl["alpha_n_per_cm"]["mean"][k]), _cell(cl["alpha_n_per_cm"]["sem"][k]),
-                _cell(hm["alpha_n_per_cm"]["mean"][k]),
                 _cell(cl["sigma_S_per_m"]["mean"][k]), _cell(cl["sigma_S_per_m"]["sem"][k]),
             ]))  # fmt: skip
     ir_path = prefix.parent / f"{prefix.name}-ir.tsv"
