@@ -112,7 +112,8 @@ def thermodynamic_factor(traj: Trajectory, cation: str, anion: str, *, k_max_nm:
     k2, modes, sk = partial_sk(series)
     labels = [cation, anion, *solvents] if apart else ["ions", *solvents]
     return {
-        "TDF_newman": {**stat([p.tdf for p in per]), "whole_run": whole.tdf},
+        "TDF_newman": {**stat([p.tdf for p in per]), "blocks": [p.tdf for p in per],
+                       "whole_run": whole.tdf},
         "TDF_molal": {**stat([p.tdf_molal for p in per]), "whole_run": whole.tdf_molal},
         # the salt holds two ions; V̄ of one ion of the merged species is half of it
         "nu_e_cm3_per_mol": stat([2 * p.partial_volumes[0] * molar for p in per]),

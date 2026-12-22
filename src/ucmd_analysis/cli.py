@@ -213,13 +213,14 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--viscosity-mPa-s", type=float, default=None,
                    help="adds Yeh–Hummer-corrected D; record the source of η")  # fmt: skip
     t.add_argument("--nu-e-cm3-per-mol", type=float, default=None,
-                   help="partial molar volume of the salt: adds t₊ in the VOL frame "
-                        "(record its source)")  # fmt: skip
+                   help="partial molar volume of the salt: adds t₊ (and, with --tdf, D±) in "
+                        "the VOL frame (record its source)")  # fmt: skip
     t.add_argument("--nu-e-err-cm3-per-mol", type=float, default=None,
                    help="its error; needs --nu-e-cm3-per-mol")  # fmt: skip
     t.add_argument("--tdf", type=float, default=None,
                    help="thermodynamic factor 1 + dln f±/dln c (molarity basis, TDF_newman of "
-                        "`ucmd-analyze tdf`): adds the salt diffusion coefficient D±")  # fmt: skip
+                        "`ucmd-analyze tdf`): adds the salt diffusion coefficient D± (SOL "
+                        "frame; VOL too with --nu-e-cm3-per-mol)")  # fmt: skip
     td.add_argument("--cation", default="Li")
     td.add_argument("--anion", default="PF6")
     td.add_argument("--k-max-per-nm", type=float, required=True,
