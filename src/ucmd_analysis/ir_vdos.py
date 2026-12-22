@@ -15,12 +15,15 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
 - **Self and cross:** J = Σ_s J_s over molecule species → ⟨JJ⟩ = Σ_s⟨J_sJ_s⟩ + cross terms.
   Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
   series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
-- **Drift:** the per-block mean of √m·v (VDOS) is subtracted before the ACF (thermostat
-  barycentre drift). The charge current J is not: subtracting the block mean shifts the
-  unbiased ACF by about −S_J(0)/T_block at every lag, so σ(0) loses the fraction
-  Σ_k w_k·dt/T_block of the two-sided lag window w — one half for Hann with max lag = half a
-  block, all of it with no window — whatever the correlation time (review UnitcellMD#82). A
-  neutral system's J does not see the centre-of-mass drift (Σ q_a = 0).
+- **No mean is subtracted**, neither from J nor from √m·v (UnitcellMD#82; for the VDOS decided
+  2026-12-22). Subtracting a block mean shifts the unbiased ACF by about −S(0)/T_block at every
+  lag, so S(0) loses the fraction Σ_k w_k·dt/T_block of the two-sided lag window w — one half for
+  Hann with max lag = half a block, all of it with no window — whatever the correlation time.
+  For J that is σ(0); for the VDOS it is g(0), which carries the self-diffusion (the per-atom
+  block mean is the atom's displacement over the block divided by its length). A drift of the
+  whole system is the barycentre's: J does not see it (Σ q_a = 0), and in the VDOS it is 3 of the
+  3N degrees of freedom; the engine removes the total momentum at the start, and momentum-
+  conserving dynamics keep it zero. spectra_from_h5md reports its share of the kinetic energy.
 - **Drude packages (spec 0.2.0):** trajectories hold the cores only, with the charges q' of the
   package, so the IR is a fixed-charge IR; the Drude motion is not in it.
 - **Intensities:** classical headline. The exact quantum line shape is
@@ -74,6 +77,38 @@ def _summary(values: np.ndarray, n_blocks: int) -> dict:
     return {"mean": values.mean(axis=0), "sem": sem}
 
 
+def resolution_cm(max_lag_ps: float, window: str) -> float:
+    """Full width (cm⁻¹) of the main lobe of the two-sided lag window, zero to zero: the window
+    of length 2L has its first zeros at ±1/L (Hann) or ±1/(2L) (none), so 2/(c·L) or 1/(c·L).
+    It sets the resolution; the padded point spacing does not (A9 §4)."""
+    lobes = {"hann": 2.0, "none": 1.0}
+    if window not in lobes:
+        raise ValueError(f"window {window!r}: use one of {tuple(lobes)}")
+    return lobes[window] / (c.SPEED_OF_LIGHT_CM_PER_PS * max_lag_ps)
+
+
+def ensemble_from_run_config(text: str | None) -> str:
+    """The ensemble of a run from its resolved run configuration (spec run-config.md): NVE
+    without a [thermostat], NVT with one, NPT (NPH) with a [barostat]; with the kinds and the
+    coupling keys, which set how much a thermostat broadens bands (A9 §10 risk 4)."""
+    if text is None:
+        return "not recorded in the trajectory"
+    import tomllib
+
+    config = tomllib.loads(text)
+
+    def coupling(table: dict) -> str:
+        keys = [f"{k} = {table[k]:g}" for k in ("tau_ps", "friction_per_ps") if k in table]
+        return ", ".join([str(table.get("kind", "unknown")), *keys])
+
+    thermostat, barostat = config.get("thermostat"), config.get("barostat")
+    parts = [coupling(thermostat)] if thermostat else []
+    if barostat:
+        parts.append("barostat " + coupling(barostat))
+    name = ("NPT" if thermostat else "NPH") if barostat else ("NVT" if thermostat else "NVE")
+    return f"{name} ({'; '.join(parts)})" if parts else name
+
+
 def vdos_from_velocities(v_nm_per_ps: np.ndarray, masses_amu: np.ndarray, dt_ps: float,
                          temperature_K: float, *, max_lag_ps: float, n_blocks: int = 5,
                          window: str = "hann", pad: int = 4) -> dict:  # fmt: skip
@@ -93,20 +128,21 @@ def _vdos_from_weighted(weighted: np.ndarray, dt_ps: float, temperature_K: float
                         pad: int) -> dict:  # fmt: skip
     """vdos_from_velocities of an already mass-weighted series (frames, atoms, 3)."""
     n_lag, size = _lag_and_block(weighted.shape[0], dt_ps, max_lag_ps, n_blocks)
-    acfs = np.stack([autocorrelation(weighted[s] - weighted[s].mean(axis=0), n_lag)
+    acfs = np.stack([autocorrelation(weighted[s], n_lag)
                      for s in blocks(weighted.shape[0], n_blocks)])  # fmt: skip
     return _vdos_from_acfs(acfs, size, weighted.shape[1], dt_ps, temperature_K,
                            window=window, pad=pad)  # fmt: skip
 
 
 class _StreamingAcf:
-    """Unbiased ACF of the block-mean-free series, per block, from consecutive chunks.
+    """Unbiased ACF of a series minus a given per-block mean, per block, from consecutive chunks.
 
-    Equals `autocorrelation(x - mean, n_lag)` of every block (`means` is that mean). Only the last
-    n_lag − 1 frames of the running block are kept, in one array that is reused from block to
-    block: the cross terms of a chunk with its past are one FFT cross-correlation, summed over the
-    columns in the frequency domain. Everything else is built per batch of COLUMNS columns, so a
-    chunk is never copied at full width (proposed patch for UnitcellMD#82: the note's < 4 GB).
+    Equals `autocorrelation(x - mean, n_lag)` of every block (`means`, (blocks, columns); the VDOS
+    passes zeros, UnitcellMD#82). Only the last n_lag − 1 frames of the running block are kept,
+    in one array that is reused from block to block: the cross terms of a chunk with its past are
+    one FFT cross-correlation, summed over the columns in the frequency domain. Everything else
+    is built per batch of COLUMNS columns, so a chunk is never copied at full width (proposed
+    patch for UnitcellMD#82: the note's < 4 GB).
     """
 
     COLUMNS = 256  # columns per FFT batch: bounds the complex work arrays
@@ -163,6 +199,7 @@ def _vdos_from_acfs(acfs: np.ndarray, size: int, n_atoms: int, dt_ps: float,
         "settings": {
             "dt_ps": dt_ps,
             "max_lag_ps": (n_lag - 1) * dt_ps,
+            "resolution_cm": resolution_cm((n_lag - 1) * dt_ps, window),
             "n_blocks": n_blocks,
             "block_ps": size * dt_ps,
             "window": window,
@@ -172,7 +209,7 @@ def _vdos_from_acfs(acfs: np.ndarray, size: int, n_atoms: int, dt_ps: float,
         },
         "notes": [
             "g(ν̃) = 2c·S(ν̃)/(k_B T) of C(t) = Σ_a m_a⟨v_a(0)·v_a(t)⟩; ∫g dν̃ = 3·n_atoms",
-            "per-block mean velocity subtracted before the ACF (barycentre drift)",
+            "no mean velocity subtracted: g(0) keeps the self-diffusion (UnitcellMD#82)",
         ],
     }
 
@@ -242,6 +279,7 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
         "settings": {
             "dt_ps": dt_ps,
             "max_lag_ps": (n_lag - 1) * dt_ps,
+            "resolution_cm": resolution_cm((n_lag - 1) * dt_ps, window),
             "n_blocks": n_blocks,
             "block_ps": size * dt_ps,
             "window": window,
@@ -271,11 +309,16 @@ def _group_atom_indices(system, spec: str) -> np.ndarray:
     return idx
 
 
-def _frame_count(path: Path | str) -> int:
+def _run_config(path: Path | str) -> str | None:
+    """The resolved run configuration stored in the trajectory, or None if it has none."""
     import h5py
 
     with h5py.File(path, "r") as fh:
-        return int(fh["particles/all/position/step"].shape[0])
+        config = fh["parameters/ucmd"].get("run_config_toml")
+        if config is None:
+            return None
+        text = config[()]
+        return text.decode("utf-8") if isinstance(text, bytes) else str(text)
 
 
 def _block_pieces(offset: int, n: int, size: int, n_blocks: int) -> list[tuple[int, slice]]:
@@ -295,11 +338,12 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
     """VDOS and IR of a spec H5MD trajectory, read chunk-wise (io.read_h5md_chunks).
 
     Two passes over the file. Pass 1 keeps the charge current J(t) per molecule species (frames,
-    3) for the IR part, and the block means of √m·v per VDOS group. Pass 2 builds the VDOS ACF of
-    every block from the chunks (`_StreamingAcf`): per group only the last n_lag − 1 frames of the
-    running block are held, never the whole series; the peak memory is about six chunk arrays
-    (chunk_frames × atoms × 3 × 8 B; positions are read too) plus one (n_lag − 1)-frame tail per
-    VDOS group. Default VDOS groups are `all` plus one per
+    3) for the IR part, and sums the barycentre's kinetic energy |Σ m v|²/M against the total
+    Σ m v² (`meta["barycentre_kinetic_fraction"]`; nothing is subtracted). Pass 2 builds the
+    VDOS ACF of every block from the chunks (`_StreamingAcf`): per group only the last n_lag − 1
+    frames of the running block are held, never the whole series; the peak memory is about six
+    chunk arrays (chunk_frames × atoms × 3 × 8 B; positions are read too) plus one
+    (n_lag − 1)-frame tail per VDOS group. Default VDOS groups are `all` plus one per
     molecule species; `vdos_groups` overrides them (species names or MOLECULE:ELEMENT[:BONDS]).
     `neutral_only` restricts the current (full and self series) to molecule types with zero net
     charge; the VDOS groups are unaffected. `max_lag_ps=None` is half the block length. Returns
@@ -307,11 +351,9 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
     vdos_from_velocities. A file without velocities raises io's ValueError.
     """
     j_parts: dict[str, list[np.ndarray]] | None = None
-    sums: dict[str, np.ndarray] = {}
     times, volumes = [], []
-    n_frames = _frame_count(path)
-    size = n_frames // n_blocks
-    offset = 0
+    kinetic_com = kinetic_all = 0.0  # Σ_t |P_t|²/M and Σ_t Σ_a m_a v_a² (amu·nm²/ps²)
+    run_config = _run_config(path)
     for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
         if j_parts is None:
             system = chunk.system
@@ -326,19 +368,16 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                 groups = {g: _group_atom_indices(system, g) for g in vdos_groups}
             contrib = np.sort(np.concatenate(list(species.values())))
             j_parts = {"full": [], **{n: [] for n in species}}
-            sums = {g: np.zeros((n_blocks, 3 * len(idx))) for g, idx in groups.items()}
         v = chunk.velocities_nm_per_ps
         times.append(chunk.times_ps)
         volumes.append(chunk.volumes_nm3())
-        q, sqrt_m = system.charges, np.sqrt(system.masses)
+        q, m = system.charges, system.masses
         j_parts["full"].append((v[:, contrib, :] * q[contrib][None, :, None]).sum(axis=1))
         for name, idx in species.items():
             j_parts[name].append((v[:, idx, :] * q[idx][None, :, None]).sum(axis=1))
-        for name, idx in groups.items():
-            w = (v[:, idx, :] * sqrt_m[idx][None, :, None]).reshape(len(v), -1)
-            for b, sel in _block_pieces(offset, len(v), size, n_blocks):
-                sums[name][b] += w[sel].sum(axis=0)
-        offset += len(v)
+        momentum = np.einsum("a,fak->fk", m, v)
+        kinetic_com += float(np.sum(momentum**2)) / float(m.sum())
+        kinetic_all += float(np.einsum("a,fak,fak->", m, v, v))
     if j_parts is None:
         raise ValueError(f"{path}: no frames")
     t = np.concatenate(times)
@@ -352,7 +391,8 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                            {n: np.concatenate(p) for n, p in j_parts.items() if n != "full"},
                            dt_ps, temperature_K, volume, **kw)  # fmt: skip
     n_lag, size = _lag_and_block(len(t), dt_ps, max_lag_ps, n_blocks)
-    streams = {g: _StreamingAcf(size, n_lag, s / size) for g, s in sums.items()}
+    streams = {g: _StreamingAcf(size, n_lag, np.zeros((n_blocks, 3 * len(idx))))
+               for g, idx in groups.items()}  # fmt: skip
     offset = 0
     for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
         v, sqrt_m = chunk.velocities_nm_per_ps, np.sqrt(system.masses)
@@ -373,11 +413,14 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
         "neutral_only": neutral_only,
         "ir_species": [n for n in j_parts if n != "full"],
         "vdos_groups": list(groups),
+        "ensemble": ensemble_from_run_config(run_config),
+        "barycentre_kinetic_fraction": kinetic_com / kinetic_all if kinetic_all > 0 else 0.0,
         "window": window,
         "pad": pad,
         "n_blocks": n_blocks,
         "block_ps": block_ps,
         "max_lag_ps": max_lag_ps,
+        "resolution_cm": ir["settings"]["resolution_cm"],
         "chunk_frames": chunk_frames,
     }
     return {"ir": ir, "vdos": vdos, "meta": meta}
@@ -400,12 +443,20 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
     settings_note = (f"window={s['window']} pad={s['pad']} n_blocks={s['n_blocks']} "
                      f"block={s['block_ps']:.3g}ps max_lag={s['max_lag_ps']:.3g}ps")  # fmt: skip
     nu = ir["wavenumber_cm"]
+    spacing = float(nu[1] - nu[0]) if len(nu) > 1 else float("nan")
+    run_notes = [
+        f"# note: ensemble: {meta.get('ensemble', 'not recorded in the trajectory')}",
+        f"# note: resolution {s['resolution_cm']:.3g} cm-1 (main lobe of the {s['window']} lag "
+        f"window, zero to zero); point spacing {spacing:.3g} cm-1 (pad {s['pad']}: padding "
+        "interpolates, it adds no resolution)",
+    ]
     header = ["wavenumber_cm", "series", "alpha_n_classical_per_cm",
               "alpha_n_classical_per_cm_sem", "sigma_S_per_m", "sigma_S_per_m_sem"]  # fmt: skip
     lines = [
         "# ucmd-table 1",
         f"# title: IR spectrum, {meta['temperature_K']:g} K",
         f"# note: {settings_note}",
+        *run_notes,
         "# note: one intensity, classical = harmonic-corrected: beta*w^2*<MM>_cl already is the "
         "quantum result in the harmonic approximation; do not multiply by x/(1-exp(-x))",
         "# note: fixed charges, no electronic polarization: band positions are the force "
@@ -433,6 +484,7 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
         "# ucmd-table 1",
         f"# title: mass-weighted VDOS, {meta['temperature_K']:g} K",
         f"# note: {settings_note}",
+        *run_notes,
         "# note: g normalized so that its integral over nu is 3*n_atoms per group "
         "(classical degrees of freedom)",
         "# note: constrained bonds give no bands; a strong thermostat broadens bands",
