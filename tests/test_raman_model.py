@@ -17,7 +17,7 @@ import pytest
 
 from ucmd_analysis import cli
 from ucmd_analysis import constants as c
-from ucmd_analysis.io import read_h5md, read_h5md_chunks
+from ucmd_analysis.io import read_h5md
 from ucmd_analysis.raman import band, raman_spectrum
 from ucmd_analysis.raman_model import (
     check_topology,
@@ -25,6 +25,7 @@ from ucmd_analysis.raman_model import (
     load_model,
     molecule_alpha,
     system_alpha,
+    system_alpha_from_h5md,
 )
 
 BOHR = c.BOHR_IN_NM
@@ -227,21 +228,19 @@ def test_end_to_end_cli_band_and_depolarization(tmp_path: Path, capsys):
     assert out["series"] == ["CO", "CO:bound", "CO:free", "all"]
     assert out["skipped_species"] == ["Li"] and out["unused_models"] == []
     assert out["r_cut_nm"] == pytest.approx(0.3)
-    assert out["bound_fraction"]["CO"] == pytest.approx(1 / N_CO)
+    # molecule 0 has a Li in every frame, the others never: fixed membership in every block
+    assert out["membership"] == {"CO": {"bound": [1] * 5, "free": [N_CO - 1] * 5,
+                                        "mixed": [0] * 5}}  # fmt: skip
     assert out["frames"] == N_FRAMES
 
     models = {"CO": load_model(model_path)}
     traj = read_h5md(traj_path)
     li = traj.system.atoms_where("Li", "Li")
-    whole = system_alpha(traj, models, li_group=li, carbonyl_groups=["CO"], r_cut_nm=0.3)
-    chunked_parts: dict[str, list[np.ndarray]] = {}
-    for chunk in read_h5md_chunks(traj_path, chunk_frames=7):
-        part = system_alpha(chunk, models, li_group=li, carbonyl_groups=["CO"], r_cut_nm=0.3)
-        for key, value in part["series"].items():
-            chunked_parts.setdefault(key, []).append(value)
+    kw = {"n_blocks": 5, "li_group": li, "carbonyl_groups": ["CO"], "r_cut_nm": 0.3}
+    whole = system_alpha(traj, models, **kw)
+    chunked = system_alpha_from_h5md(traj_path, models, chunk_frames=7, **kw)
     for key, value in whole["series"].items():
-        got = np.concatenate(chunked_parts[key])
-        assert got == pytest.approx(value, rel=1e-10, abs=1e-12), key
+        assert chunked["series"][key] == pytest.approx(value, rel=1e-10, abs=1e-12), key
     series = whole["series"]
     assert series["CO"] == pytest.approx(_expected_alpha(dr), rel=1e-10)
     assert series["CO:bound"] + series["CO:free"] == pytest.approx(series["CO"])
