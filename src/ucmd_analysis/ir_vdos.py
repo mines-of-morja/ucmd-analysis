@@ -11,7 +11,8 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
 - **IR (charge current):** the cell dipole of ions in a periodic box is ill-defined, its
   derivative is not: J(t) = Σ_a q_a v_a (e·nm/ps). With ω²⟨MM⟩(ω) = ⟨JJ⟩(ω),
   σ(ν̃) = β·S_J(ν̃)/(6V) in SI S/m and α(ν̃)·n(ν̃) = σ/(c·ε₀) in cm⁻¹ (n taken constant, so
-  the reported quantity is α·n, not α). The DC conductivity lives at the low-ν̃ end of σ.
+  the reported quantity is α·n, not α). The DC conductivity lives at the low-ν̃ end of σ;
+  molecular dipoles that relax slower than the max lag add to it there (κ check below).
 - **Self and cross:** J = Σ_s J_s over molecule species → ⟨JJ⟩ = Σ_s⟨J_sJ_s⟩ + cross terms.
   Per-species self spectra are reported individually; the sum of all cross terms is one `cross`
   series, computed as full − Σ self per block, so full = Σ self + cross holds exactly per block.
@@ -26,6 +27,10 @@ H5MD trajectory (io.read_h5md_chunks), and write_tables writes the ucmd-tables t
   conserving dynamics keep it zero. spectra_from_h5md reports its share of the kinetic energy.
 - **Drude packages (spec 0.2.0):** trajectories hold the cores only, with the charges q' of the
   package, so the IR is a fixed-charge IR; the Drude motion is not in it.
+- **κ check (A9 §5 item 1):** spectra_from_h5md sets σ(ν̃ = 0) of 'full' against the Green–Kubo
+  κ of green_kubo (ionic centre-of-mass currents `species_current`, scaled charges), on the same
+  blocks and with the same lag window (`_kappa_check`). A consistency number, not a test: both
+  come from the same velocities (A1.5 §1).
 - **Intensities:** classical headline. The exact quantum line shape is
   α·n = ω(1 − e^{−βħω})/(6ħcε₀V)·∫⟨MM⟩_qm e^{−iωt} dt; the harmonic correction
   ⟨MM⟩_qm(ω) ≈ βħω/(1 − e^{−βħω})·⟨MM⟩_cl(ω) turns it into β ω²⟨MM⟩_cl/(6cε₀V), the classical
@@ -42,9 +47,10 @@ from pathlib import Path
 import numpy as np
 
 from . import constants as c
+from .green_kubo import species_current
 from .io import read_h5md_chunks
-from .spectra import autocorrelation, cosine_spectrum
-from .uncertainty import blocks
+from .spectra import autocorrelation, cosine_spectrum, taper
+from .uncertainty import blocks, mean_sem
 
 
 def _check_velocities(v_nm_per_ps: np.ndarray, per_atom: np.ndarray, name: str) -> np.ndarray:
@@ -292,7 +298,8 @@ def _ir_from_currents(j_full: np.ndarray, j_species: dict[str, np.ndarray], dt_p
             "one intensity, classical = harmonic-corrected: β ω²⟨MM⟩_cl already is the quantum α·n "
             "in the harmonic approximation (factor βħω/(1−e^{−βħω}) not applied twice)",
             "cross = full − Σ self per block, so full = Σ self + cross holds exactly",
-            "the DC conductivity is the low-ν̃ end of the σ column of 'full'",
+            "the DC conductivity is the low-ν̃ end of the σ column of 'full'; molecular dipoles "
+            "relaxing slower than the max lag add to it (κ check of spectra_from_h5md)",
         ],
     }
 
@@ -331,6 +338,58 @@ def _block_pieces(offset: int, n: int, size: int, n_blocks: int) -> list[tuple[i
     return out
 
 
+def _kappa_check(sigma0_blocks: np.ndarray, j_q: np.ndarray, volumes_nm3: np.ndarray,
+                 z: dict[str, float], dt_ps: float, temperature_K: float, *, n_lag: int,
+                 n_blocks: int, window: str) -> dict:  # fmt: skip
+    """A9 §5 item 1: σ(ν̃ = 0) of 'full' per block against the Green–Kubo κ of the same blocks.
+
+    κ is green_kubo's κ = e²/(3k_B T V)·∫⟨J_q(0)·J_q(t)⟩dt of the ionic current
+    J_q = Σ_s z_s J_s (`species_current`, scaled charges z_s, e·nm/ps), with green_kubo's unit
+    chain and per-block volume. The integral is cut as the spectrum cuts it: the sum
+    dt·[C₀/2 + Σ_{k≥1} w_k C_k] with the spectrum's lag window w, which is σ(0) = β·S_J(0)/(6V)
+    term by term. In the continuum, by parts, it is the running integral I(t) averaged over
+    0..L (L the max lag) with the weight −dw/dt, (π/2L)·sin(πt/L) for Hann; without a window it
+    is I(L) (mine). Padding does not
+    change σ(0). green_kubo's own κ (a flat plateau window, blocks ≥ 4× the lag) is not used: its
+    window is fixed by the user before a comparison.
+
+    For a neutral system J_full − J_q is the time derivative of the molecular dipoles about their
+    centres of mass (mine). Its zero-frequency weight vanishes only when the lag window is long
+    against the dipoles' relaxation time; dipoles M relaxing exponentially with τ ≫ max lag add
+    about β⟨M²⟩/(3Vτ) to σ(0) (mine). So the ratio tells how much of σ(0) is not ionic conduction.
+    """
+    w = taper(n_lag, window)
+    kappa = []
+    for s in blocks(len(j_q), n_blocks):
+        acf = autocorrelation(j_q[s], n_lag)  # no mean subtracted, as for J (module docstring)
+        integral = dt_ps * (0.5 * acf[0] + float(np.dot(w[1:], acf[1:])))  # e²·nm²/ps
+        v_m3 = float(volumes_nm3[s].mean()) * c.NM_IN_M**3
+        pre = c.NM2_PER_PS_IN_M2_PER_S / (3 * c.BOLTZMANN_J_PER_K * temperature_K * v_m3)
+        kappa.append(c.ELEMENTARY_CHARGE_C**2 * pre * integral)  # S/m
+    kappa_b = np.array(kappa)
+    sigma = dict(zip(("mean", "sem"), mean_sem(sigma0_blocks), strict=True))
+    kap = dict(zip(("mean", "sem"), mean_sem(kappa_b), strict=True))
+    # ratio of the block means; first-order error from the paired blocks: sem(σ_b − r·κ_b)/κ̄
+    ratio = ratio_sem = float("nan")
+    if kap["mean"] != 0.0:  # κ̄ = 0 only if the ions do not move
+        ratio = sigma["mean"] / kap["mean"]
+        ratio_sem = mean_sem(sigma0_blocks - ratio * kappa_b)[1] / abs(kap["mean"])
+    return {
+        "sigma0_S_per_m": sigma,
+        "kappa_gk_S_per_m": kap,
+        "difference_S_per_m": dict(
+            zip(("mean", "sem"), mean_sem(sigma0_blocks - kappa_b), strict=True)
+        ),  # σ(0) − κ, paired by block
+        "ratio": {"mean": ratio, "sem": ratio_sem},
+        "charges": "scaled",
+        "z": dict(z),
+        "note": "σ(ν̃ = 0) of 'full' against the Green–Kubo κ of the ionic centre-of-mass currents "
+        "(green_kubo.species_current, scaled charges) over the same blocks and lag window; the "
+        "same velocities, so not an independent estimate (A1.5 §1); the difference comes from "
+        "molecular dipoles that relax slower than the max lag (A9 §5)",
+    }
+
+
 def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                       vdos_groups: list[str] | None = None, neutral_only: bool = False,
                       max_lag_ps: float | None = None, n_blocks: int = 5, window: str = "hann",
@@ -339,7 +398,9 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
 
     Two passes over the file. Pass 1 keeps the charge current J(t) per molecule species (frames,
     3) for the IR part, and sums the barycentre's kinetic energy |Σ m v|²/M against the total
-    Σ m v² (`meta["barycentre_kinetic_fraction"]`; nothing is subtracted). Pass 2 builds the
+    Σ m v² (`meta["barycentre_kinetic_fraction"]`; nothing is subtracted), and the ionic current
+    Σ_s z_s J_s of the charged species for the κ check (`meta["kappa_check"]`, `_kappa_check`;
+    with `neutral_only` or without ions it says why it does not apply). Pass 2 builds the
     VDOS ACF of every block from the chunks (`_StreamingAcf`): per group only the last n_lag − 1
     frames of the running block are held, never the whole series; the peak memory is about six
     chunk arrays (chunk_frames × atoms × 3 × 8 B; positions are read too) plus one
@@ -353,6 +414,7 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
     j_parts: dict[str, list[np.ndarray]] | None = None
     times, volumes = [], []
     kinetic_com = kinetic_all = 0.0  # Σ_t |P_t|²/M and Σ_t Σ_a m_a v_a² (amu·nm²/ps²)
+    j_ion: list[np.ndarray] = []  # Σ_s z_s J_s, scaled charges (e·nm/ps), for the κ check
     run_config = _run_config(path)
     for chunk in read_h5md_chunks(path, chunk_frames=chunk_frames, velocities=True):
         if j_parts is None:
@@ -368,6 +430,7 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                 groups = {g: _group_atom_indices(system, g) for g in vdos_groups}
             contrib = np.sort(np.concatenate(list(species.values())))
             j_parts = {"full": [], **{n: [] for n in species}}
+            ions = {n: m.charge for n, m in system.species.items() if abs(m.charge) >= 1e-6}
         v = chunk.velocities_nm_per_ps
         times.append(chunk.times_ps)
         volumes.append(chunk.volumes_nm3())
@@ -375,6 +438,9 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
         j_parts["full"].append((v[:, contrib, :] * q[contrib][None, :, None]).sum(axis=1))
         for name, idx in species.items():
             j_parts[name].append((v[:, idx, :] * q[idx][None, :, None]).sum(axis=1))
+        if ions and not neutral_only:
+            j_ion.append(sum(z * species_current(chunk, system.species[n])
+                             for n, z in ions.items()))  # fmt: skip
         momentum = np.einsum("a,fak->fk", m, v)
         kinetic_com += float(np.sum(momentum**2)) / float(m.sum())
         kinetic_all += float(np.einsum("a,fak,fak->", m, v, v))
@@ -391,6 +457,15 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
                            {n: np.concatenate(p) for n, p in j_parts.items() if n != "full"},
                            dt_ps, temperature_K, volume, **kw)  # fmt: skip
     n_lag, size = _lag_and_block(len(t), dt_ps, max_lag_ps, n_blocks)
+    if neutral_only:
+        kappa_check = {"note": "not applicable: the current holds no ions (neutral_only)"}
+    elif not ions:
+        kappa_check = {"note": "not applicable: no charged species"}
+    else:
+        kappa_check = _kappa_check(ir["blocks"]["sigma_S_per_m"]["full"][:, 0],
+                                   np.concatenate(j_ion), np.concatenate(volumes), ions, dt_ps,
+                                   temperature_K, n_lag=n_lag, n_blocks=n_blocks,
+                                   window=window)  # fmt: skip
     streams = {g: _StreamingAcf(size, n_lag, np.zeros((n_blocks, 3 * len(idx))))
                for g, idx in groups.items()}  # fmt: skip
     offset = 0
@@ -421,6 +496,7 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
         "block_ps": block_ps,
         "max_lag_ps": max_lag_ps,
         "resolution_cm": ir["settings"]["resolution_cm"],
+        "kappa_check": kappa_check,
         "chunk_frames": chunk_frames,
     }
     return {"ir": ir, "vdos": vdos, "meta": meta}
@@ -428,6 +504,22 @@ def spectra_from_h5md(path: Path | str, temperature_K: float, *,
 
 def _cell(x: float) -> str:
     return f"{x:.6g}"
+
+
+def _kappa_note(check: dict | None) -> str:
+    """The IR header line of the κ check (A9 §5 item 1), ASCII like the other notes."""
+    if check is None:
+        return "# note: kappa check: not in the result"
+    if "ratio" not in check:
+        return f"# note: kappa check: {check['note']}"
+    s, k, r = check["sigma0_S_per_m"], check["kappa_gk_S_per_m"], check["ratio"]
+    return (
+        f"# note: kappa check: sigma(0) of full {s['mean']:.4g} +/- {s['sem']:.2g} S/m, "
+        f"Green-Kubo kappa {k['mean']:.4g} +/- {k['sem']:.2g} S/m (ionic centre-of-mass "
+        "currents, scaled charges, same blocks and lag window), ratio "
+        f"{r['mean']:.3g} +/- {r['sem']:.2g}; same velocities, not an independent estimate; a "
+        "difference comes from molecular dipoles that relax slower than the max lag"
+    )
 
 
 def write_tables(prefix: Path | str, result: dict) -> list[Path]:
@@ -462,6 +554,7 @@ def write_tables(prefix: Path | str, result: dict) -> list[Path]:
         "# note: fixed charges, no electronic polarization: band positions are the force "
         "field's, intensities semi-quantitative",
         "# note: constrained bonds give no bands; a strong thermostat broadens bands",
+        _kappa_note(meta.get("kappa_check")),
         "# plot: x=wavenumber_cm y=alpha_n_classical_per_cm group=series",
         "\t".join(header),
     ]
