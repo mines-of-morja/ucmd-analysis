@@ -18,12 +18,23 @@ concentration, so J⁰ = T J^M with T_ij = δ_ij + c_i M_j/ρ₀ and L⁰ = T L^
 c_i M_j/ρ₀ = ω_j/ω₀ with the mass fractions ω of frames.py; the t₊ of the transformed L⁰ is
 Eq. 2 of the frames note, t₊⁰ = (t₊^COM − ω₋)/ω₀, which `sol_from_com` checks independently.
 
-Frame note: this D± is in the solvent-velocity frame (Newman's convention). Restricted-diffusion
-experiments measure in the volume-average frame (Newman & Chapman 1973); the difference is
-second order for dilute salt and is stated here, not corrected.
+Volume frame: with the same ∇c and zero current the salt flux relative to the volume-average
+velocity is c₀ν₀ times the one relative to the solvent, so
+
+    D±^VOL = (1 − c ν_e)·D±^SOL,   ν_e the partial molar volume of the salt, c₀ν₀ = 1 − c ν_e,
+
+first order in c: 5.7 % at 1 M with ν_e = 56.8 cm³/mol (Lundgren 2015, EC:DEC). It agrees
+with Lehnert 2025 Eq. 9 when their TDF^Ψ ∝ 1/Ψ₀ (their SI Eq. S10). The split of ν_e into ions
+does not enter. It is reported when `transport` had ν_e (UnitcellMD design A11 §2, decided
+2026-12-22). Which frame a measured D± is in comes from its source: Nyman 2008's "apparent
+diffusion coefficient" (their Table 1) is (1 − c ν_e) times their solvent-frame coefficient,
+i.e. D±^VOL; Lehnert 2025 (Fig. 4) compares MD D±^VOL with the measured D± of Landesfeind 2019
+and Valøen 2005.
 """
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -52,12 +63,20 @@ def solvent_frame_l(L_pp: float, L_mm: float, L_pm: float, omega_plus: float, om
     return float(l0[0, 0]), float(l0[1, 1]), float(l0[0, 1])
 
 
-def salt_diffusion_from_transport(result: dict, tdf: float) -> dict:
-    """D± from the result of `transport` (with `_blocks` for block errors) and a TDF.
+def salt_diffusion_from_transport(result: dict, tdf: float | Sequence[float]) -> dict:
+    """D± from the result of `transport` (with `_blocks` for block errors) and the TDF.
 
     Refused without the SOL frame: that is exactly the case of a non-binary salt or a charged
     extra species (frames.py). Per block the COM-frame L is transformed and D± evaluated;
-    mean ± sem follow from the blocks (`uncertainty.mean_sem`)."""
+    mean ± sem follow from the blocks (`uncertainty.mean_sem`).
+
+    `tdf` is one value, or one value per block of the same trajectory and the same blocks (as
+    `thermodynamic_factor` gives them in `TDF_newman["blocks"]`): each block's D± then uses its
+    own TDF, so the TDF's error, and its correlation with L, are in the sem (GRU-1).
+
+    With ν_e in the result (`transport(..., nu_e_cm3_per_mol=...)`) the volume-frame value
+    D±^VOL = (1 − c ν_e)·D±^SOL is added. Its `err_nu_e` = c·D±^SOL·err(ν_e) is a separate part,
+    not added to the sem, and null without an error of ν_e (as for t₊^VOL in transport.py)."""
     frames = result["_meta"].get("frames", {})
     if "omega_0" not in frames:
         reason = frames.get("not_reported", "no solvent frame reported")
@@ -67,21 +86,50 @@ def salt_diffusion_from_transport(result: dict, tdf: float) -> dict:
     c_n = frames["c_e_mol_per_L"] * 1e3 * AVOGADRO_PER_MOL  # 1/m³
     temperature_K = result["_meta"]["temperature_K"]
 
-    def one(lpp: float, lmm: float, lpm: float) -> float:
-        l0 = solvent_frame_l(lpp, lmm, lpm, omega_plus, omega_minus, omega_0)
-        return salt_diffusion(*l0, c_n, temperature_K, tdf)
-
     per_block = result.get("_blocks")
     if per_block and "L_pp" in per_block:
-        values = [
-            one(*v)
-            for v in zip(per_block["L_pp"], per_block["L_mm"], per_block["L_pm"], strict=True)
-        ]
+        ls = list(zip(per_block["L_pp"], per_block["L_mm"], per_block["L_pm"], strict=True))
+        have_blocks = True
     else:
-        values = [one(result["L_pp"]["mean"], result["L_mm"]["mean"], result["L_pm"]["mean"])]
+        ls = [(result["L_pp"]["mean"], result["L_mm"]["mean"], result["L_pm"]["mean"])]
+        have_blocks = False
+    tdf_out: float | dict
+    if isinstance(tdf, Sequence | np.ndarray):
+        tdfs = [float(t) for t in tdf]
+        if not have_blocks or len(tdfs) != len(ls):
+            got = f"{len(ls)} blocks of L" if have_blocks else "no blocks of L"
+            raise ValueError(
+                f"{len(tdfs)} TDF blocks need as many blocks of L from the same trajectory "
+                f"(transport keep_blocks=True); got {got}"
+            )
+        tdf_mean, tdf_sem = mean_sem(tdfs)
+        tdf_out = {"mean": tdf_mean, "sem": tdf_sem, "blocks": tdfs}
+    else:
+        tdfs = [float(tdf)] * len(ls)
+        tdf_out = float(tdf)
+
+    def one(lpp: float, lmm: float, lpm: float, t: float) -> float:
+        l0 = solvent_frame_l(lpp, lmm, lpm, omega_plus, omega_minus, omega_0)
+        return salt_diffusion(*l0, c_n, temperature_K, t)
+
+    values = [one(*lb, t) for lb, t in zip(ls, tdfs, strict=True)]
     mean, sem = mean_sem(values)
-    return {
-        "D_pm_m2_per_s": {"mean": mean, "sem": sem, "blocks": values},
-        "frame": "solvent",
-        "tdf": tdf,
+    out: dict = {"D_pm_SOL_m2_per_s": {"mean": mean, "sem": sem, "blocks": values},
+                 "tdf": tdf_out}  # fmt: skip
+    nu_e = frames.get("nu_e_cm3_per_mol")
+    if nu_e is None:
+        out["not_reported"] = "D_pm_VOL: needs nu_e_cm3_per_mol in transport"
+        return out
+    c_e = frames["c_e_mol_per_L"] * 1e-3  # mol/cm³
+    factor = 1.0 - c_e * nu_e
+    vol = [factor * v for v in values]
+    vol_mean, vol_sem = mean_sem(vol)
+    nu_e_err = frames.get("nu_e_err_cm3_per_mol")
+    out["D_pm_VOL_m2_per_s"] = {
+        "mean": vol_mean,
+        "sem": vol_sem,
+        "blocks": vol,
+        "err_nu_e": None if nu_e_err is None else c_e * abs(mean) * nu_e_err,
     }
+    out["volume_factor"] = factor
+    return out

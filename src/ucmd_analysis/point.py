@@ -1,10 +1,12 @@
 """One state point of the Gruber campaign (GRU-1, design §6): every analysis in one dict.
 
 Runs density, Green–Kubo viscosity (from the thermo table of the GK run), TDF, transport
-with Yeh–Hummer from that viscosity, D± in the solvent frame from that TDF, Stefan–Maxwell
-(solvent merged and six-species), and clusters (α_MD, §6.8). A step that raises is recorded
-as `{"error": ...}` so the other steps are kept; the cross-point fits (DCW, mass action,
-Walden) are in gruber.py and run over a set of points, not here.
+with Yeh–Hummer from that viscosity, D± from that TDF (solvent frame; volume frame too when
+ν_e is given, design A11 §2; the TDF of each block with the L of the same block, so the TDF's
+error is in the sem of D±), Stefan–Maxwell (solvent merged and six-species), and clusters
+(α_MD, §6.8). A step that raises is recorded as `{"error": ...}` so the other steps are kept;
+the cross-point fits (DCW, mass action, Walden) are in gruber.py and run over a set of points,
+not here.
 """
 
 from __future__ import annotations
@@ -92,7 +94,7 @@ def analyze_point(
                         nu_e_cm3_per_mol=nu_e_cm3_per_mol,
                         nu_e_err_cm3_per_mol=nu_e_err_cm3_per_mol, keep_blocks=True)  # fmt: skip
         if tdf is not None and "TDF_newman" in tdf:
-            res["salt_diffusion"] = salt_diffusion_from_transport(res, tdf["TDF_newman"]["mean"])
+            res["salt_diffusion"] = salt_diffusion_from_transport(res, tdf["TDF_newman"]["blocks"])
         del res["_blocks"]
         return res
 

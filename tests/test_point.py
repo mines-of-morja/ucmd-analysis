@@ -67,7 +67,8 @@ def _write(tmp: Path) -> tuple[Path, Path]:
 def test_every_step_reports_and_d_pm_uses_the_tdf(tmp_path: Path) -> None:
     traj, thermo = _write(tmp_path)
     out = analyze_point(str(traj), 300.0, thermo=str(thermo), skip_ps=10.0, max_lag_ps=0.2,
-                        k_max_per_nm=4.0, cation_atom="Li", anion_atom="P")  # fmt: skip
+                        k_max_per_nm=4.0, cation_atom="Li", anion_atom="P",
+                        nu_e_cm3_per_mol=60.0, nu_e_err_cm3_per_mol=3.0)  # fmt: skip
     steps = ("density", "viscosity", "tdf", "transport", "stefan_maxwell_merged",
              "stefan_maxwell_species", "clusters")  # fmt: skip
     for name in steps:
@@ -77,8 +78,15 @@ def test_every_step_reports_and_d_pm_uses_the_tdf(tmp_path: Path) -> None:
         out["viscosity"]["viscosity_Pa_s"]["mean"] * 1e3
     )
     sd = out["transport"]["salt_diffusion"]
-    assert sd["tdf"] == out["tdf"]["TDF_newman"]["mean"]
-    assert sd["D_pm_m2_per_s"]["mean"] > 0
+    # GRU-1: the TDF of each block goes with the L of the same block, so its error is in the sem
+    assert sd["tdf"]["blocks"] == out["tdf"]["TDF_newman"]["blocks"]
+    assert sd["tdf"]["mean"] == out["tdf"]["TDF_newman"]["mean"]
+    assert sd["D_pm_SOL_m2_per_s"]["mean"] > 0
+    # UnitcellMD#82: with ν_e the volume frame is reported too (synthetic ν_e here)
+    c_cm3 = out["transport"]["_meta"]["frames"]["c_e_mol_per_L"] * 1e-3
+    assert sd["D_pm_VOL_m2_per_s"]["mean"] == pytest.approx(
+        (1 - c_cm3 * 60.0) * sd["D_pm_SOL_m2_per_s"]["mean"], rel=1e-12
+    )
     assert "D_Li_YH_m2_per_s" in out["transport"]  # viscosity from the GK step went in
     assert 0.0 <= out["clusters"]["free_cation_fraction"]["mean"] <= 1.0
     json.dumps(out)

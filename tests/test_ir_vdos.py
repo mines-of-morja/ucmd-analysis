@@ -15,7 +15,13 @@ import pytest
 
 from ucmd_analysis import constants as c
 from ucmd_analysis.cli import main as cli_main
-from ucmd_analysis.ir_vdos import ir_from_velocities, spectra_from_h5md, vdos_from_velocities
+from ucmd_analysis.ir_vdos import (
+    ensemble_from_run_config,
+    ir_from_velocities,
+    spectra_from_h5md,
+    vdos_from_velocities,
+    write_tables,
+)
 from ucmd_analysis.spectra import autocorrelation, cosine_spectrum, harmonic_correction
 
 DT, T, V_NM3 = 0.002, 298.15, 42.0  # ps, K, nm³
@@ -273,8 +279,10 @@ def _h5_doc() -> dict:
     }
 
 
-def _write_h5md(path: Path, velocities: np.ndarray | None, n_frames: int = 10) -> None:
-    """Same layout as test_io_chunks._write_h5md, with the charged/neutral species above."""
+def _write_h5md(path: Path, velocities: np.ndarray | None, n_frames: int = 10,
+                run_config: str | None = None) -> None:  # fmt: skip
+    """Same layout as test_io_chunks._write_h5md, with the charged/neutral species above, and
+    optionally the run configuration the engine stores (spec trajectory-h5md.md §1)."""
     import h5py
 
     n = velocities.shape[0] if velocities is not None else n_frames
@@ -292,6 +300,8 @@ def _write_h5md(path: Path, velocities: np.ndarray | None, n_frames: int = 10) -
         u = fh.create_group("parameters/ucmd")
         u["system_json"] = json.dumps(_h5_doc())
         u.attrs["engine_version"] = "synthetic"
+        if run_config is not None:
+            u["run_config_toml"] = run_config
 
 
 @pytest.fixture
@@ -422,3 +432,159 @@ def test_the_streaming_acf_holds_one_tail_and_no_full_width_copy():
     assert peak < 0.5 * x.nbytes, f"peak {peak / 1e6:.0f} MB for a {x.nbytes / 1e6:.0f} MB chunk"
     with pytest.raises(ValueError, match="in order"):
         stream.add(0, x[:10])
+
+
+def test_vdos_keeps_the_zero_frequency_weight():
+    """UnitcellMD#82 (decided 2026-12-22): no mean is subtracted from the velocities. For
+    Ornstein–Uhlenbeck velocities, C(t) = 3·n·k_BT·e^{−|t|/τ}, g(ν̃ = 0) equals the core's
+    spectrum of that exact ACF within 5 % (the scatter is about 1.5 %), and the area is 3·n
+    within 2 %. The per-atom block mean subtracted before removed about half of g(0), the part
+    that carries the self-diffusion (A9 §2)."""
+    n_atoms, mass, tau, dt, n_blocks, size = 200, 12.0, 0.05, 0.01, 5, 1000  # τ, dt in ps
+    rng = np.random.default_rng(21)
+    a, s = np.exp(-dt / tau), np.sqrt(KT / mass)
+    v = np.empty((n_blocks * size, n_atoms, 3))
+    v[0] = rng.normal(0.0, s, (n_atoms, 3))
+    kick = rng.normal(0.0, s * np.sqrt(1.0 - a * a), v.shape)
+    for k in range(1, len(v)):
+        v[k] = a * v[k - 1] + kick[k]
+    res = vdos_from_velocities(v, np.full(n_atoms, mass), dt, T, max_lag_ps=5.0,
+                               n_blocks=n_blocks)  # fmt: skip
+    n_lag = round(5.0 / dt) + 1
+    _, s_exact = cosine_spectrum(3 * n_atoms * KT * a ** np.arange(n_lag), dt)
+    g_exact = 2 * c.SPEED_OF_LIGHT_CM_PER_PS * s_exact / KT
+    g = res["vdos_per_cm"]["mean"]
+    assert g[0] == pytest.approx(g_exact[0], rel=0.05)
+    assert np.trapezoid(g, res["wavenumber_cm"]) == pytest.approx(3 * n_atoms, rel=0.02)
+
+
+def test_diatomic_ir_and_vdos():
+    """A9.1(b): a harmonic diatomic, m = 12/16 amu, q = ±0.3 e, ω₀ = 1000 cm⁻¹, vibrating along x
+    with its centre of mass at rest: v₁ = (μ/m₁)·v_r, v₂ = −(μ/m₂)·v_r, v_r = A cos(ω₀t + φ),
+    A²/2 = k_BT/μ. J = q·v_r, so one IR line at ω₀ ± 1 cm⁻¹ whose σ area follows from
+    C_J(0) = q²k_BT/μ within 2 %; one VDOS line with area 1 within 2 %: the diatomic has one
+    vibrational degree of freedom, not n_atoms (A9 §9, corrected 2026-12-22)."""
+    m1, m2, q, nu0 = 12.0, 16.0, 0.3, 1000.0
+    mu = m1 * m2 / (m1 + m2)
+    t = np.arange(25000) * DT
+    omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
+    v_r = np.sqrt(2 * KT / mu) * np.cos(omega * t + 1.1)
+    v = np.zeros((len(t), 2, 3))
+    v[:, 0, 0], v[:, 1, 0] = mu / m1 * v_r, -mu / m2 * v_r
+    ir = ir_from_velocities(v, [q, -q], DT, T, V_NM3, max_lag_ps=5.0, n_blocks=5)
+    nu = ir["wavenumber_cm"]
+    sigma = ir["classical"]["full"]["sigma_S_per_m"]["mean"]
+    assert _centroid(nu, sigma, 900.0, 1100.0) == pytest.approx(nu0, abs=1.0)
+    j_si = c.ELEMENTARY_CHARGE_C * c.NM_IN_M / c.PS_IN_S
+    c_j0_si = q**2 * KT / mu * j_si**2  # (C·m/s)²
+    expected = (c_j0_si / (2 * c.SPEED_OF_LIGHT_CM_PER_PS) * c.PS_IN_S
+                / (6 * V_NM3 * c.NM_IN_M**3 * c.BOLTZMANN_J_PER_K * T))  # fmt: skip
+    assert np.trapezoid(sigma, nu) == pytest.approx(expected, rel=0.02)
+    vd = vdos_from_velocities(v, np.array([m1, m2]), DT, T, max_lag_ps=5.0, n_blocks=5)
+    g = vd["vdos_per_cm"]["mean"]
+    assert _centroid(vd["wavenumber_cm"], g, 900.0, 1100.0) == pytest.approx(nu0, abs=1.0)
+    assert np.trapezoid(g, vd["wavenumber_cm"]) == pytest.approx(1.0, rel=0.02)
+
+
+def test_barycentre_kinetic_fraction_is_reported_not_subtracted(tmp_path: Path):
+    """UnitcellMD#82: a drift of the whole system is not removed from the VDOS; its share of the
+    kinetic energy, Σ_t |P_t|²/M over Σ_t Σ_a m_a v_a², is in `meta`, so a run where it matters
+    can be seen (a share of 3/(3N) is thermal; momentum-conserving runs give 0)."""
+    w = _thermal_oscillators(1000.0, H5_MASSES, 2000, seed=5) + np.array([0.05, -0.02, 0.01])
+    path = tmp_path / "drift.h5"
+    _write_h5md(path, w)
+    kw = {"max_lag_ps": 1.0, "n_blocks": 2, "window": "none", "pad": 1}
+    res = spectra_from_h5md(path, T, chunk_frames=7, **kw)
+    p = (w * H5_MASSES[None, :, None]).sum(axis=1)
+    want = (p**2).sum() / H5_MASSES.sum() / (H5_MASSES[None, :, None] * w**2).sum()
+    assert res["meta"]["barycentre_kinetic_fraction"] == pytest.approx(want, rel=1e-10)
+    ref = vdos_from_velocities(w, H5_MASSES, H5_DT, T, **kw)["vdos_per_cm"]["mean"]
+    assert res["vdos"]["all"]["vdos_per_cm"]["mean"] == pytest.approx(ref, rel=1e-12)
+
+
+NVT_CONFIG = '[thermostat]\nkind = "nose-hoover-chain"\ntemperature_K = 298.15\ntau_ps = 0.2\n'
+
+
+def test_ensemble_from_the_run_config():
+    """A9 §10 risk 4: the ensemble and the thermostat coupling go into meta and the header."""
+    assert ensemble_from_run_config(None) == "not recorded in the trajectory"
+    assert ensemble_from_run_config("[integrator]\ntimestep_fs = 1.0\n") == "NVE"
+    assert ensemble_from_run_config(NVT_CONFIG) == "NVT (nose-hoover-chain, tau_ps = 0.2)"
+    langevin = '[thermostat]\nkind = "langevin"\ntemperature_K = 300\nfriction_per_ps = 1.0\n'
+    assert ensemble_from_run_config(langevin) == "NVT (langevin, friction_per_ps = 1)"
+    npt = NVT_CONFIG + '[barostat]\nkind = "c-rescale"\npressure_bar = 1.0\ntau_ps = 2.0\n'
+    assert ensemble_from_run_config(npt) == (
+        "NPT (nose-hoover-chain, tau_ps = 0.2; barostat c-rescale, tau_ps = 2)"
+    )
+
+
+def test_header_states_ensemble_and_resolution(tmp_path: Path):
+    """A9 §10 risks 4 and 8: meta and both table headers name the ensemble and the resolution,
+    the full width of the lag window's main lobe from zero to zero: 2/(c·max_lag) for Hann,
+    1/(c·max_lag) without a window. The padded point spacing is named as interpolation (risk 8)."""
+    v = _thermal_oscillators(1000.0, H5_MASSES, 2000, seed=5)
+    path = tmp_path / "nvt.h5"
+    _write_h5md(path, v, run_config=NVT_CONFIG)
+    res = spectra_from_h5md(path, T, max_lag_ps=1.0, n_blocks=2)
+    assert res["meta"]["ensemble"] == "NVT (nose-hoover-chain, tau_ps = 0.2)"
+    hann = 2 / (c.SPEED_OF_LIGHT_CM_PER_PS * 1.0)
+    assert res["meta"]["resolution_cm"] == pytest.approx(hann, rel=1e-12)
+    assert res["ir"]["settings"]["resolution_cm"] == pytest.approx(hann, rel=1e-12)
+    for table in write_tables(tmp_path / "s", res):
+        lines = table.read_text(encoding="utf-8").splitlines()
+        assert "# note: ensemble: NVT (nose-hoover-chain, tau_ps = 0.2)" in lines
+        note = next(line for line in lines if line.startswith("# note: resolution"))
+        assert f"{hann:.3g} cm-1" in note and "padding interpolates" in note
+    plain = spectra_from_h5md(path, T, max_lag_ps=1.0, n_blocks=2, window="none")
+    assert plain["meta"]["resolution_cm"] == pytest.approx(hann / 2, rel=1e-12)
+    bare = tmp_path / "bare.h5"
+    _write_h5md(bare, v)
+    assert spectra_from_h5md(bare, T, max_lag_ps=1.0, n_blocks=2)["meta"]["ensemble"] == (
+        "not recorded in the trajectory"
+    )
+
+
+def test_neutral_only_and_full_agree_at_high_frequency():
+    """A9.3 (A8 §7: "neutral-only and full IR agree at high ω for a neutral solvent; max deviation
+    stated"). Synthetic liquid: 100 neutral diatomics (12/16 amu, ±0.3 e, internal mode at
+    1000 cm⁻¹, analytic thermal velocities) and 4 + 4 monatomic ions (7/35 amu, ±0.8 e) with
+    Ornstein–Uhlenbeck velocities, τ = 0.05 ps. Monatomic ions have no internal mode, so above
+    500 cm⁻¹ full − neutral-only is the tail of the ionic Drude spectrum plus cross noise:
+    stated as max |full − neutral-only| / (neutral-only peak), 0.19 % for this seed (0.12–0.19 %
+    on three seeds). Pass (delegated choice, UnitcellMD#82, 2026-12-22): ≤ 1 % and band areas
+    (900–1100 cm⁻¹) within 2 % (A9.1's area tolerance). The draft's "within 2 combined SE at every
+    point" is not used: the Drude tail is a real, systematic difference, larger than the SE at
+    97 % of the points. At ν̃ → 0 the ions dominate: that is the point of the test."""
+    dt, n_blocks, block, n_mol, n_ion = 0.004, 5, 2500, 100, 4
+    m1, m2, q, nu0, tau = 12.0, 16.0, 0.3, 1000.0, 0.05
+    mu = m1 * m2 / (m1 + m2)
+    rng = np.random.default_rng(0)
+    t = np.arange(n_blocks * block) * dt
+    omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
+    phases = rng.uniform(0, 2 * np.pi, (n_mol, 3))
+    v_r = np.sqrt(2 * KT / mu) * np.cos(omega * t[:, None, None] + phases[None])
+    v = np.zeros((len(t), 2 * n_mol + 2 * n_ion, 3))
+    v[:, 0 : 2 * n_mol : 2], v[:, 1 : 2 * n_mol : 2] = mu / m1 * v_r, -mu / m2 * v_r
+    ion_mass = np.array([7.0] * n_ion + [35.0] * n_ion)
+    a, s = np.exp(-dt / tau), np.sqrt(KT / ion_mass)[:, None]
+    w = np.empty((len(t), 2 * n_ion, 3))
+    w[0] = rng.normal(size=(2 * n_ion, 3)) * s
+    kick = rng.normal(size=w.shape) * s[None] * np.sqrt(1 - a * a)
+    for k in range(1, len(t)):
+        w[k] = a * w[k - 1] + kick[k]
+    v[:, 2 * n_mol :] = w
+    charges = np.array([q, -q] * n_mol + [0.8] * n_ion + [-0.8] * n_ion)
+    mol = np.arange(2 * n_mol)
+    kw = {"max_lag_ps": 5.0, "n_blocks": n_blocks}
+    full = ir_from_velocities(v, charges, dt, T, V_NM3, **kw)
+    neutral = ir_from_velocities(v[:, mol], charges[mol], dt, T, V_NM3, **kw)
+    nu = full["wavenumber_cm"]
+    f = full["classical"]["full"]["alpha_n_per_cm"]["mean"]
+    g = neutral["classical"]["full"]["alpha_n_per_cm"]["mean"]
+    high = nu >= 500.0
+    max_dev = float(np.max(np.abs(f - g)[high]) / np.max(g[high]))
+    assert max_dev <= 0.01, f"max |full − neutral-only| above 500 cm⁻¹: {max_dev:.2%} of the peak"
+    band = (nu > 900.0) & (nu < 1100.0)
+    assert np.trapezoid(f[band], nu[band]) == pytest.approx(np.trapezoid(g[band], nu[band]),
+                                                            rel=0.02)  # fmt: skip
+    assert f[0] > 100 * abs(g[0])  # the ionic Drude part separates the two at low frequency

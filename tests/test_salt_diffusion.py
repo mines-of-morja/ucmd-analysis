@@ -132,15 +132,17 @@ def test_block_wise_mean_sem() -> None:
         )
     ]
     mean, sem = mean_sem(by_hand)
-    assert out["D_pm_m2_per_s"]["mean"] == pytest.approx(mean, rel=1e-12)
-    assert out["D_pm_m2_per_s"]["sem"] == pytest.approx(sem, rel=1e-12)
-    assert out["D_pm_m2_per_s"]["blocks"] == pytest.approx(by_hand, rel=1e-12)
-    assert out["frame"] == "solvent" and out["tdf"] == tdf
+    assert out["D_pm_SOL_m2_per_s"]["mean"] == pytest.approx(mean, rel=1e-12)
+    assert out["D_pm_SOL_m2_per_s"]["sem"] == pytest.approx(sem, rel=1e-12)
+    assert out["D_pm_SOL_m2_per_s"]["blocks"] == pytest.approx(by_hand, rel=1e-12)
+    assert out["tdf"] == tdf
+    # without ν_e in the transport result there is no VOL value, and the reason is given
+    assert "D_pm_VOL_m2_per_s" not in out and "nu_e" in out["not_reported"]
     # without _blocks the means are used and the sem is NaN
     bare = {k: v for k, v in result.items() if k != "_blocks"}
     single = salt_diffusion_from_transport(bare, tdf)
-    assert single["D_pm_m2_per_s"]["mean"] > 0
-    assert np.isnan(single["D_pm_m2_per_s"]["sem"])
+    assert single["D_pm_SOL_m2_per_s"]["mean"] > 0
+    assert np.isnan(single["D_pm_SOL_m2_per_s"]["sem"])
 
 
 def _trajectory(seed: int = 5) -> Trajectory:
@@ -188,7 +190,7 @@ def test_from_transport_result_and_t_plus_sol_consistency() -> None:
         t_plus = (l0[0] - l0[2]) / (l0[0] + l0[1] - 2 * l0[2])
         assert t_plus == pytest.approx(t_sol, abs=1e-9)
     sd = salt_diffusion_from_transport(out, 1.8)
-    d = sd["D_pm_m2_per_s"]
+    d = sd["D_pm_SOL_m2_per_s"]
     assert d["mean"] > 0 and d["sem"] > 0
     assert 1e-12 < d["mean"] < 1e-8  # between the ionic D's, m²/s
 
@@ -211,10 +213,93 @@ def test_cli_tdf_adds_salt_diffusion(tmp_path, capsys) -> None:
     assert cli.main([*args, "--tdf", "1.8"]) == 0
     out = json.loads(capsys.readouterr().out)
     sd = out["salt_diffusion"]
-    assert sd["frame"] == "solvent" and sd["tdf"] == 1.8
-    assert sd["D_pm_m2_per_s"]["mean"] > 0 and sd["D_pm_m2_per_s"]["sem"] > 0
+    assert sd["tdf"] == 1.8
+    assert sd["D_pm_SOL_m2_per_s"]["mean"] > 0 and sd["D_pm_SOL_m2_per_s"]["sem"] > 0
     assert "_blocks" not in out
     expected = salt_diffusion_from_transport(
         transport(traj, 300.0, "Li", "PF6", keep_blocks=True), 1.8
     )
-    assert sd["D_pm_m2_per_s"]["mean"] == pytest.approx(expected["D_pm_m2_per_s"]["mean"], rel=1e-9)
+    assert sd["D_pm_SOL_m2_per_s"]["mean"] == pytest.approx(
+        expected["D_pm_SOL_m2_per_s"]["mean"], rel=1e-9
+    )
+    assert "D_pm_VOL_m2_per_s" not in sd
+    assert cli.main([*args, "--tdf", "1.8", "--nu-e-cm3-per-mol", "60"]) == 0  # synthetic ν_e
+    sd = json.loads(capsys.readouterr().out)["salt_diffusion"]
+    assert sd["D_pm_VOL_m2_per_s"]["mean"] == pytest.approx(
+        sd["volume_factor"] * sd["D_pm_SOL_m2_per_s"]["mean"], rel=1e-12
+    )
+
+
+def _with_nu_e(result: dict, nu_e: float, nu_e_err: float | None) -> dict:
+    """The frames meta that `transport(..., nu_e_cm3_per_mol=...)` adds (synthetic ν_e)."""
+    frames = {**result["_meta"]["frames"], "nu_e_cm3_per_mol": nu_e,
+              "nu_e_err_cm3_per_mol": nu_e_err}  # fmt: skip
+    return {**result, "_meta": {**result["_meta"], "frames": frames}}
+
+
+def test_volume_frame_is_one_minus_c_nu_e_times_the_solvent_frame() -> None:
+    """UnitcellMD#82 (decided 2026-12-22): with ν_e, D±^VOL = (1 − c ν_e)·D±^SOL per block
+    (A11 §2), and the ν_e error is a separate part c·D±^SOL·err(ν_e), as for t₊^VOL."""
+    rng = np.random.default_rng(4)
+    nu_e, nu_e_err = 60.0, 3.0  # cm³/mol, synthetic
+    result = _with_nu_e(_result_dict(rng), nu_e, nu_e_err)
+    out = salt_diffusion_from_transport(result, 1.7)
+    c_cm3 = result["_meta"]["frames"]["c_e_mol_per_L"] * 1e-3  # mol/cm³
+    sol, vol = out["D_pm_SOL_m2_per_s"], out["D_pm_VOL_m2_per_s"]
+    assert vol["blocks"] == pytest.approx([(1 - c_cm3 * nu_e) * d for d in sol["blocks"]],
+                                          rel=1e-12)  # fmt: skip
+    assert (vol["mean"], vol["sem"]) == pytest.approx(mean_sem(vol["blocks"]), rel=1e-12)
+    assert vol["err_nu_e"] == pytest.approx(c_cm3 * sol["mean"] * nu_e_err, rel=1e-12)
+    assert out["volume_factor"] == pytest.approx(1 - c_cm3 * nu_e, rel=1e-12)
+    assert "not_reported" not in out
+    no_err = salt_diffusion_from_transport(_with_nu_e(_result_dict(rng), nu_e, None), 1.7)
+    assert no_err["D_pm_VOL_m2_per_s"]["err_nu_e"] is None
+
+
+def test_volume_frame_agrees_with_lehnert_eq9_from_the_com_frame() -> None:
+    """Independent of `solvent_frame_l`: Lehnert 2025 Eq. 9, D^VOL/TDF^VOL =
+    (c₀ν₀/ω₀)² D^COM/TDF^COM, with D^Ψ = (2k_BT·TDF^Ψ/c)·det L^Ψ/(L₊₊ + L₋₋ − 2L₊₋) and
+    the frame rule of their SI Eq. S10, TDF^Ψ ∝ 1/Ψ₀ (TDF^SOL = our TDF, TDF^COM = TDF/ω₀,
+    TDF^VOL = TDF/(c₀ν₀)). Evaluated on the COM-frame L directly, for random SPD L."""
+    rng = np.random.default_rng(9)
+    nu_e, tdf = 58.0, 1.6  # cm³/mol, synthetic
+    for _ in range(5):
+        result = _with_nu_e(_result_dict(rng), nu_e, None)
+        out = salt_diffusion_from_transport(result, tdf)
+        f = result["_meta"]["frames"]
+        c_cm3 = f["c_e_mol_per_L"] * 1e-3
+        c0nu0, omega_0 = 1.0 - c_cm3 * nu_e, f["omega_0"]
+        c_n = f["c_e_mol_per_L"] * 1e3 * AVOGADRO_PER_MOL
+        for d_vol, lpp, lmm, lpm in zip(out["D_pm_VOL_m2_per_s"]["blocks"],
+                                        result["_blocks"]["L_pp"], result["_blocks"]["L_mm"],
+                                        result["_blocks"]["L_pm"], strict=True):  # fmt: skip
+            ratio = (lpp * lmm - lpm**2) / (lpp + lmm - 2 * lpm)
+            d_com = 2 * KT * (tdf / omega_0) / c_n * ratio
+            lehnert = (c0nu0 / omega_0) ** 2 * (tdf / c0nu0) / (tdf / omega_0) * d_com
+            assert d_vol == pytest.approx(lehnert, rel=1e-10)
+
+
+def test_per_block_tdf_is_paired_with_the_blocks_of_l() -> None:
+    """GRU-1: a TDF per block (same trajectory, same blocks) is used block by block, so the
+    TDF's own error enters the sem of D±; mismatched or missing blocks are refused."""
+    rng = np.random.default_rng(6)
+    result = _result_dict(rng)
+    one_l = (result["_blocks"]["L_pp"][0], result["_blocks"]["L_mm"][0],
+             result["_blocks"]["L_pm"][0])  # fmt: skip
+    for key, value in zip(("L_pp", "L_mm", "L_pm"), one_l, strict=True):
+        result["_blocks"][key] = [value] * 5  # no scatter of L: all of the sem is the TDF's
+    tdfs = [1.5, 1.9, 1.7, 1.6, 1.8]
+    out = salt_diffusion_from_transport(result, tdfs)
+    base = salt_diffusion_from_transport(result, 1.0)["D_pm_SOL_m2_per_s"]["blocks"][0]
+    d = out["D_pm_SOL_m2_per_s"]
+    assert d["blocks"] == pytest.approx([base * t for t in tdfs], rel=1e-12)
+    assert d["sem"] == pytest.approx(base * mean_sem(tdfs)[1], rel=1e-12)
+    assert out["tdf"]["blocks"] == tdfs
+    assert (out["tdf"]["mean"], out["tdf"]["sem"]) == pytest.approx(mean_sem(tdfs), rel=1e-12)
+    with pytest.raises(ValueError, match="blocks"):
+        salt_diffusion_from_transport(result, tdfs[:4])
+    bare = {k: v for k, v in result.items() if k != "_blocks"}
+    with pytest.raises(ValueError, match="blocks"):
+        salt_diffusion_from_transport(bare, tdfs)
+    with pytest.raises(ValueError, match="positive"):
+        salt_diffusion_from_transport(result, [1.5, 1.9, -0.1, 1.6, 1.8])
