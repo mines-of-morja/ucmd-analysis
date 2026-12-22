@@ -3,7 +3,8 @@
 Runs density, Green–Kubo viscosity (from the thermo table of the GK run), TDF, transport
 with Yeh–Hummer from that viscosity, D± from that TDF (solvent frame; volume frame too when
 ν_e is given, design A11 §2; the TDF of each block with the L of the same block, so the TDF's
-error is in the sem of D±), Stefan–Maxwell (solvent merged and six-species), and clusters
+error is in the sem of D±, and the TDF's validation state goes with D± as `tdf_validation`),
+Stefan–Maxwell (solvent merged and six-species), and clusters
 (α_MD, §6.8). A step that raises is recorded as `{"error": ...}` so the other steps are kept;
 the cross-point fits (DCW, mass action, Walden) are in gruber.py and run over a set of points,
 not here.
@@ -95,6 +96,7 @@ def analyze_point(
                         nu_e_err_cm3_per_mol=nu_e_err_cm3_per_mol, keep_blocks=True)  # fmt: skip
         if tdf is not None and "TDF_newman" in tdf:
             res["salt_diffusion"] = salt_diffusion_from_transport(res, tdf["TDF_newman"]["blocks"])
+            res["salt_diffusion"]["tdf_validation"] = tdf["_meta"]["validation"]
         del res["_blocks"]
         return res
 
