@@ -2,7 +2,8 @@
 
 Known answers: independent harmonic oscillators with analytic thermal velocities give one line
 at their frequency; the VDOS area is the degrees-of-freedom count 3·n_atoms, and the IR/σ area
-follows from the core's sum rule 2c∫S_J dν̃ = C_J(0) = q²⟨v²⟩.
+follows from the core's sum rule 2c∫S_J dν̃ = C_J(0) = q²⟨v²⟩. The κ check of §5 item 1: independent
+Ornstein–Uhlenbeck ions give the Nernst–Einstein κ.
 """
 
 from __future__ import annotations
@@ -280,25 +281,27 @@ def _h5_doc() -> dict:
 
 
 def _write_h5md(path: Path, velocities: np.ndarray | None, n_frames: int = 10,
-                run_config: str | None = None) -> None:  # fmt: skip
-    """Same layout as test_io_chunks._write_h5md, with the charged/neutral species above, and
-    optionally the run configuration the engine stores (spec trajectory-h5md.md §1)."""
+                run_config: str | None = None, doc: dict | None = None,
+                dt_ps: float = H5_DT) -> None:  # fmt: skip
+    """Same layout as test_io_chunks._write_h5md, with the charged/neutral species above (or
+    `doc`), and optionally the run configuration the engine stores (spec trajectory-h5md.md §1)."""
     import h5py
 
     n = velocities.shape[0] if velocities is not None else n_frames
+    n_atoms = velocities.shape[1] if velocities is not None else len(H5_MASSES)
     steps = np.arange(n)
     with h5py.File(path, "w") as fh:
         p = fh.create_group("particles/all/position")
-        p["step"], p["time"] = steps, steps * H5_DT
-        p["value"] = np.zeros((n, len(H5_MASSES), 3))
+        p["step"], p["time"] = steps, steps * dt_ps
+        p["value"] = np.zeros((n, n_atoms, 3))
         if velocities is not None:
             vg = fh.create_group("particles/all/velocity")
-            vg["step"], vg["time"], vg["value"] = steps, steps * H5_DT, velocities
+            vg["step"], vg["time"], vg["value"] = steps, steps * dt_ps, velocities
         e = fh.create_group("particles/all/box/edges")
-        e["step"], e["time"] = steps, steps * H5_DT
+        e["step"], e["time"] = steps, steps * dt_ps
         e["value"] = np.tile(np.eye(3) * H5_BOX_NM, (n, 1, 1))
         u = fh.create_group("parameters/ucmd")
-        u["system_json"] = json.dumps(_h5_doc())
+        u["system_json"] = json.dumps(doc or _h5_doc())
         u.attrs["engine_version"] = "synthetic"
         if run_config is not None:
             u["run_config_toml"] = run_config
@@ -359,6 +362,13 @@ def test_neutral_only_drops_the_ion_current(h5md_velocities):
     assert not np.allclose(got, full)  # the ions do carry current
 
 
+DESIGN_COLUMNS = {  # UnitcellMD docs/design/A9-vdos-ir.md §6
+    "spec-ir.tsv": ["wavenumber_cm", "series", "alpha_n_classical_per_cm",
+                    "alpha_n_classical_per_cm_sem", "sigma_S_per_m", "sigma_S_per_m_sem"],
+    "spec-vdos.tsv": ["wavenumber_cm", "group", "vdos_per_cm", "vdos_per_cm_sem"],
+}  # fmt: skip
+
+
 def test_cli_spectra_writes_both_tables(h5md_velocities, tmp_path, capsys):
     path, _ = h5md_velocities
     prefix = tmp_path / "spec"
@@ -378,9 +388,15 @@ def test_cli_spectra_writes_both_tables(h5md_velocities, tmp_path, capsys):
         assert f"x=wavenumber_cm y={ycol} group={gcol}" in plot
         header = next(line for line in lines if not line.startswith("#")).split("\t")
         assert {"wavenumber_cm", ycol, gcol} <= set(header)
+        assert header == DESIGN_COLUMNS[stem]  # A9 §6, in this order
         assert not any("harmonic" in name for name in header)  # one IR column (UnitcellMD#82)
         body = [line for line in lines if not line.startswith("#")][1:]
         assert body and all(len(line.split("\t")) == len(header) for line in body)
+    # the κ consistency check of A9 §5 is in the JSON and in the IR header (ucmd-analysis#9)
+    check = summary["meta"]["kappa_check"]
+    assert set(check["ratio"]) == {"mean", "sem"} and check["charges"] == "scaled"
+    ir_lines = (tmp_path / "spec-ir.tsv").read_text(encoding="utf-8").splitlines()
+    assert sum(line.startswith("# note: kappa check:") for line in ir_lines) == 1
 
 
 def test_missing_velocities_raise_the_io_error(tmp_path: Path):
@@ -588,3 +604,129 @@ def test_neutral_only_and_full_agree_at_high_frequency():
     assert np.trapezoid(f[band], nu[band]) == pytest.approx(np.trapezoid(g[band], nu[band]),
                                                             rel=0.02)  # fmt: skip
     assert f[0] > 100 * abs(g[0])  # the ionic Drude part separates the two at low frequency
+
+
+def _salt_solution(n_mol: int, n_ion: int, frames: int, dt: float,
+                   seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:  # fmt: skip
+    """Velocities (frames, atoms, 3), charges, masses and the system document of n_mol neutral
+    diatomics (12/16 amu, ±0.3 e, mode at 1000 cm⁻¹, analytic thermal velocities, centre of mass
+    at rest; as in A9.3), then n_ion cations and n_ion anions (7/35 amu, ±0.8 e: formal ±1 scaled
+    by 0.8) with independent Ornstein–Uhlenbeck velocities, τ = SALT_TAU_PS, ⟨v_x²⟩ = k_BT/m."""
+    m1, m2, q, nu0 = 12.0, 16.0, 0.3, 1000.0
+    mu = m1 * m2 / (m1 + m2)
+    rng = np.random.default_rng(seed)
+    t = np.arange(frames) * dt
+    omega = 2 * np.pi * nu0 * c.SPEED_OF_LIGHT_CM_PER_PS
+    phases = rng.uniform(0, 2 * np.pi, (n_mol, 3))
+    v_r = np.sqrt(2 * KT / mu) * np.cos(omega * t[:, None, None] + phases[None])
+    v = np.zeros((frames, 2 * n_mol + 2 * n_ion, 3))
+    v[:, 0 : 2 * n_mol : 2], v[:, 1 : 2 * n_mol : 2] = mu / m1 * v_r, -mu / m2 * v_r
+    ion_mass = np.array([7.0] * n_ion + [35.0] * n_ion)
+    a, s = np.exp(-dt / SALT_TAU_PS), np.sqrt(KT / ion_mass)[:, None]
+    w = np.empty((frames, 2 * n_ion, 3))
+    w[0] = rng.normal(size=(2 * n_ion, 3)) * s
+    kick = rng.normal(size=w.shape) * s[None] * np.sqrt(1 - a * a)
+    for k in range(1, frames):
+        w[k] = a * w[k - 1] + kick[k]
+    v[:, 2 * n_mol :] = w
+    charges = np.array([q, -q] * n_mol + [0.8] * n_ion + [-0.8] * n_ion)
+    masses = np.array([m1, m2] * n_mol + list(ion_mass))
+    atom = {"Li": ("Li", 7.0, 0.8), "F": ("F", 35.0, -0.8), "C": ("C", m1, q), "O": ("O", m2, -q)}
+
+    def atoms(*names: str) -> list[dict]:
+        return [{"name": n, "element": atom[n][0], "mass_amu": atom[n][1],
+                 "charge_e": atom[n][2]} for n in names]  # fmt: skip
+
+    doc = {
+        "molecule_types": {
+            "sol": {"formal_charge_e": 0, "atoms": atoms("C", "O"), "bonds": [{"atoms": [0, 1]}]},
+            "cat": {"formal_charge_e": 1, "atoms": atoms("Li"), "bonds": []},
+            "an": {"formal_charge_e": -1, "atoms": atoms("F"), "bonds": []},
+        },
+        "components": [{"molecule_type": "sol", "count": n_mol}] * (n_mol > 0)
+        + [{"molecule_type": "cat", "count": n_ion}, {"molecule_type": "an", "count": n_ion}],
+    }
+    return v, charges, masses, doc
+
+
+SALT_TAU_PS = 0.05
+
+
+def test_kappa_check_of_monatomic_ions_is_one_to_rounding(tmp_path: Path):
+    """A9 §5 item 1 (ucmd-analysis#9): for monatomic ions the charge current Σ q_a v_a is the
+    ionic current Σ_s z_s J_s of green_kubo with the scaled charges z_s, so σ(ν̃ = 0) of 'full' and
+    the Green–Kubo κ over the same blocks and the same lag window agree to rounding. Both unit
+    chains are the modules' own: β·S_J/(6V) of the IR, e²·L of green_kubo."""
+    dt = 0.004
+    v, _, _, doc = _salt_solution(0, 4, 2500, dt, seed=1)
+    path = tmp_path / "ions.h5"
+    _write_h5md(path, v, doc=doc, dt_ps=dt)
+    res = spectra_from_h5md(path, T, max_lag_ps=1.0, n_blocks=5)
+    check = res["meta"]["kappa_check"]
+    sigma0 = res["ir"]["blocks"]["sigma_S_per_m"]["full"][:, 0]
+    assert check["sigma0_S_per_m"]["mean"] == pytest.approx(sigma0.mean(), rel=1e-12)
+    assert check["kappa_gk_S_per_m"]["mean"] == pytest.approx(sigma0.mean(), rel=1e-10)
+    assert check["ratio"]["mean"] == pytest.approx(1.0, abs=1e-10)
+    assert abs(check["difference_S_per_m"]["mean"]) < 1e-10 * sigma0.mean()
+    assert check["z"] == pytest.approx({"cat": 0.8, "an": -0.8})  # scaled, not formal ±1
+
+
+def test_kappa_check_against_nernst_einstein(tmp_path: Path):
+    """A9 §5 item 1 (ucmd-analysis#9), known answer: independent OU ions have
+    C_q(t) = Σ_i q_i²·3k_BT/m_i·e^{−|t|/τ}, so the Green–Kubo κ is the Nernst–Einstein
+    e²Σ_i q_i² D_i/(k_B T V), D_i = k_BT τ/m_i (A1.5 §1; test_green_kubo_onsager). The estimator
+    weights the ACF with the spectrum's lag window w; its exact expectation is
+    e²/(3k_B T V)·dt·C_q(0)·[½ + Σ_k w_k a^k], a = e^{−dt/τ} (Hann at 1 ps: 1.2 % below the
+    Nernst–Einstein value). κ is checked against it within 3 block SEM (5.87 ± 0.55 S/m against
+    5.24 S/m for this seed). With the vibrating neutral diatomics the ratio σ(0)/κ stays at 1,
+    0.9994 ± 0.0007 for this seed (0.9994–1.0006 on five seeds): a molecular dipole carries no
+    zero-frequency weight once the lag window is long against its correlation time (33 fs here)."""
+    dt, frames, n_blocks, max_lag, n_ion = 0.004, 12500, 5, 1.0, 4
+    v, charges, masses, doc = _salt_solution(20, n_ion, frames, dt, seed=2)
+    path = tmp_path / "salt.h5"
+    _write_h5md(path, v, doc=doc, dt_ps=dt)
+    res = spectra_from_h5md(path, T, max_lag_ps=max_lag, n_blocks=n_blocks)
+    check = res["meta"]["kappa_check"]
+
+    ions = charges.size - 2 * n_ion + np.arange(2 * n_ion)
+    c_q0 = 3 * KT * np.sum(charges[ions] ** 2 / masses[ions])  # e²·nm²/ps²
+    n_lag = round(max_lag / dt) + 1
+    k = np.arange(1, n_lag)
+    hann = 0.5 * (1 + np.cos(np.pi * k / (n_lag - 1)))
+    integral = dt * c_q0 * (0.5 + np.sum(hann * np.exp(-k * dt / SALT_TAU_PS)))  # e²·nm²/ps
+    volume_m3 = H5_BOX_NM**3 * c.NM_IN_M**3
+    pre = c.ELEMENTARY_CHARGE_C**2 / (3 * c.BOLTZMANN_J_PER_K * T * volume_m3)
+    expected = pre * integral * c.NM2_PER_PS_IN_M2_PER_S
+    d_m2_per_s = KT * SALT_TAU_PS / masses[ions] * c.NM2_PER_PS_IN_M2_PER_S  # D_i = k_BT τ/m_i
+    nernst_einstein = (c.ELEMENTARY_CHARGE_C**2 * np.sum(charges[ions] ** 2 * d_m2_per_s)
+                       / (c.BOLTZMANN_J_PER_K * T * volume_m3))  # fmt: skip
+    assert expected == pytest.approx(nernst_einstein * (1 - 0.0115), rel=1e-3)
+
+    kappa = check["kappa_gk_S_per_m"]
+    assert abs(kappa["mean"] - expected) < 3 * kappa["sem"], (kappa, expected)
+    assert kappa["sem"] < 0.15 * expected
+    ratio = check["ratio"]
+    assert ratio["mean"] == pytest.approx(1.0, abs=0.005), ratio
+    assert ratio["sem"] < 0.005
+    lines = write_tables(tmp_path / "s", res)[0].read_text(encoding="utf-8").splitlines()
+    note = next(line for line in lines if line.startswith("# note: kappa check:"))
+    assert f"{ratio['mean']:.3g}" in note
+
+
+def test_kappa_check_not_applicable_without_ions_in_the_current(h5md_velocities, tmp_path):
+    """With --neutral-only, 'full' holds no ions; with no charged species there is no κ. The check
+    then says so in meta and in the header and gives no numbers."""
+    path, _ = h5md_velocities
+    kw = {"max_lag_ps": 1.0, "n_blocks": 2}
+    res = spectra_from_h5md(path, T, neutral_only=True, **kw)
+    check = res["meta"]["kappa_check"]
+    assert "ratio" not in check and check["note"].startswith("not applicable")
+    lines = write_tables(tmp_path / "n", res)[0].read_text(encoding="utf-8").splitlines()
+    assert "# note: kappa check: " + check["note"] in lines
+
+    v, _, _, doc = _salt_solution(4, 0, 1000, H5_DT, seed=3)
+    doc["components"] = doc["components"][:1]
+    neutral = tmp_path / "neutral.h5"
+    _write_h5md(neutral, v, doc=doc)
+    check = spectra_from_h5md(neutral, T, max_lag_ps=0.5, n_blocks=2)["meta"]["kappa_check"]
+    assert "ratio" not in check and check["note"].startswith("not applicable")
