@@ -34,10 +34,15 @@ from .association import clusters_with_blocks, contacts, shell_composition, with
 from .dielectric import dielectric
 from .green_kubo import onsager_green_kubo
 from .hvap import hvap, potential_series
-from .io import read_h5md, read_h5md_chunks
+from .io import read_h5md
 from .ir_vdos import spectra_from_h5md, write_tables
 from .raman import raman_spectrum
-from .raman_model import load_model, system_alpha, write_raman_table
+from .raman_model import (
+    load_model,
+    membership_notes,
+    system_alpha_from_h5md,
+    write_raman_table,
+)
 from .salt_diffusion import salt_diffusion_from_transport
 from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
@@ -96,30 +101,24 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
             ap.error("--r-cut-nm needs a modelled species with a carbonyl O (one bond)")
         o_all = np.concatenate([system.atoms_where(n, "O", bonded=1) for n in carbonyl])
         r_cut = _r_cut(head, li, o_all, args.r_cut_nm)
-    parts: dict[str, list[np.ndarray]] = {}
-    skipped = unused = bound_fraction = None
-    dt_ps, frames = None, 0
-    for chunk in read_h5md_chunks(args.trajectory, chunk_frames=args.chunk_frames):
-        if dt_ps is None:
-            dt_ps = float(np.median(np.diff(chunk.times_ps)))
-        frames += len(chunk)
-        out = system_alpha(chunk, models, li_group=li, carbonyl_groups=carbonyl, r_cut_nm=r_cut)
-        for key, value in out["series"].items():
-            parts.setdefault(key, []).append(value)
-        skipped, unused = out["skipped_species"], out["unused_models"]
-        bound_fraction = out["bound_fraction"]
-    series = {k: np.concatenate(v) for k, v in parts.items()}
+    # Membership is fixed per block, so α(t) is assembled with the spectrum's own blocks: the
+    # series hold n_blocks · (frames // n_blocks) frames and raman_spectrum cuts the same blocks.
+    alpha = system_alpha_from_h5md(args.trajectory, models, n_blocks=args.n_blocks,
+                                   chunk_frames=args.chunk_frames, li_group=li,
+                                   carbonyl_groups=carbonyl, r_cut_nm=r_cut)  # fmt: skip
+    meta = alpha["meta"]
+    dt_ps, frames = meta["dt_ps"], meta["frames"]
     results = {
         k: raman_spectrum(
             v, dt_ps, args.temperature_K, max_lag_ps=args.max_lag_ps, n_blocks=args.n_blocks
         )
-        for k, v in series.items()
+        for k, v in alpha["series"].items()
     }
     notes = [
-        f"T = {args.temperature_K} K; Hann window; {args.n_blocks} blocks; "
-        f"max lag {args.max_lag_ps} ps; dt = {dt_ps} ps; {frames} frames",
-        "bound/free is the instantaneous per-frame state (first version); A10 §5 assigns the "
-        "state at each window's time origin — an exchanging molecule counts per frame here",
+        f"T = {args.temperature_K} K; Hann window; {args.n_blocks} blocks of "
+        f"{meta['block_frames']} frames; max lag {args.max_lag_ps} ps; dt = {dt_ps} ps; "
+        f"{frames} frames used, {meta['frames_unused']} at the end unused",
+        *membership_notes(meta),
         "classical spectra are the headline; harmonic = classical × βħω/(1−e^{−βħω}); "
         "no Stokes (ω_L−ω)⁴ factor; intensities in a₀⁶·ps",
     ]
@@ -138,11 +137,13 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
         {
             "trajectory": args.trajectory,
             "frames": frames,
+            "frames_unused": meta["frames_unused"],
             "series": sorted(results),
             "settings": {
                 "dt_ps": dt_ps,
                 "max_lag_ps": args.max_lag_ps,
                 "n_blocks": args.n_blocks,
+                "block_frames": meta["block_frames"],
                 "temperature_K": args.temperature_K,
                 "window": "hann",
                 "pad": 4,
@@ -151,9 +152,9 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
             "models": provenance,
             "r_cut_nm": r_cut,
             "carbonyl_species": carbonyl,
-            "bound_fraction": bound_fraction,
-            "skipped_species": skipped,
-            "unused_models": unused,
+            "membership": meta["membership"],
+            "skipped_species": meta["skipped_species"],
+            "unused_models": meta["unused_models"],
             "table": f"{args.out_prefix}-raman.tsv" if args.out_prefix else None,
             "notes": notes,
         },
@@ -287,14 +288,16 @@ def main(argv: list[str] | None = None) -> int:
     ra.add_argument(
         "--r-cut-nm",
         default=None,
-        help="bound/free split of carbonyl species against Li: a number or auto",
+        help="bound/free split of carbonyl species against Li, membership fixed per block: "
+        "a number or auto",
     )
     ra.add_argument("--cation", default="Li")
     ra.add_argument(
         "--chunk-frames",
         type=int,
         default=5000,
-        help="frames read at a time; only the α(t) series are kept in memory",
+        help="frames read at a time; kept in memory: the α(t) series and, for one block, the "
+        "per-molecule α of the bound/free species",
     )
     ra.add_argument("--out-prefix", default=None,
                     help="writes PREFIX-raman.tsv in the ucmd-table format")  # fmt: skip

@@ -12,24 +12,34 @@ Design: UnitcellMD docs/design/A10-raman.md §2 (model), §3 (model file), §5 (
   R the mass-weighted Kabsch rotation of x onto ref. The minimum of the mass-weighted RMSD is
   the Eckart frame (Kudin & Dymarsky, J. Chem. Phys. 122, 224105 (2005) [to be verified]) —
   the same alignment the QM side uses when the finite differences are taken.
-- **Bound/free (§5), first version:** h_m(t) = 1 if any Li lies within r_cut of the molecule's
-  carbonyl O, evaluated per frame (instantaneous state). §5 assigns the state at the time
-  origin of each block/window instead; a molecule that exchanges within a window then counts
-  fully as its initial state, while here it counts as bound for exactly the bound frames.
-  The bias is stated in the output notes.
+- **Bound/free (§5), membership fixed per block:** the rule of G2 (UnitcellMD
+  `docs/decisions/delegated-2026-12-08-gruber.md` G2; `studies/2026-12-08_gruber-vc-spectra/`
+  README §3 and `analyze.py`, `classify`), which the author's review of 2026-12-14
+  (UnitcellMD#82) asks for. Per frame, a molecule touches a Li if any Li lies within r_cut of
+  one of its carbonyl O atoms. Per block, it is bound if it touches a Li in every frame of the
+  block, free if in none, and mixed otherwise. A mixed molecule is dropped from
+  `<species>:bound` and `<species>:free` for that block; the species and `all` series keep
+  every molecule (A10 §2 eq. (1); G2 has no total series). The blocks are those of
+  `raman.raman_spectrum`, `uncertainty.blocks(n_frames, n_blocks)`; the remainder frames at the
+  end are not used. The counts of bound, free and mixed molecules per block are returned in
+  `meta["membership"]` and written into the table header, so the bias stays visible.
+  A10 §5 proposed the state at each block's time origin instead; the review replaced it.
 - Species without a model are skipped and listed; they contribute nothing to α.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 
 from . import constants as c
 from .association import contacts
-from .io import Molecules, Trajectory
+from .io import Molecules, Trajectory, read_h5md_chunks
+from .uncertainty import blocks
 
 FORMAT = "ucmd-raman-model"
 FORMAT_VERSION = 1
@@ -123,9 +133,10 @@ def molecule_alpha(x_nm: np.ndarray, model: dict) -> np.ndarray:
     return np.einsum("...ia,...ab,...jb->...ij", rot, alpha, rot)
 
 
-def _bound_mask(traj: Trajectory, mol: Molecules, li_group: np.ndarray,
+def _touch_mask(traj: Trajectory, mol: Molecules, li_group: np.ndarray,
                 r_cut_nm: float) -> np.ndarray:  # fmt: skip
-    """(frames, molecules) bool: any Li within r_cut of the molecule's carbonyl O (A10 §5)."""
+    """(frames, molecules) bool: some Li within r_cut of one of the molecule's carbonyl O atoms
+    in that frame (A10 §5). Membership is decided from it per block (`block_membership`)."""
     o = traj.system.atoms_where(mol.name, "O", bonded=1)
     if not len(o):
         raise ValueError(f"{mol.name}: no carbonyl O (an O with exactly one bond)")
@@ -133,57 +144,211 @@ def _bound_mask(traj: Trajectory, mol: Molecules, li_group: np.ndarray,
     owner[mol.atoms.ravel()] = np.repeat(np.arange(mol.count), mol.atoms.shape[1])
     o_mol = owner[o]
     near = contacts(traj.positions_nm, traj.boxes_nm, li_group, o, r_cut_nm).any(axis=1)
-    bound = np.zeros((len(traj), mol.count), dtype=bool)
+    touch = np.zeros((len(traj), mol.count), dtype=bool)
     idx = (np.arange(len(traj))[:, None] * mol.count + o_mol[None, :]).ravel()
-    np.logical_or.at(bound.reshape(-1), idx, near.ravel())
-    return bound
+    np.logical_or.at(touch.reshape(-1), idx, near.ravel())
+    return touch
+
+
+def block_membership(touch: np.ndarray) -> np.ndarray:
+    """Membership of each molecule over one block, from its per-frame mask (frames, molecules):
+    1 bound (touches a Li in every frame), 0 free (in none), −1 mixed (G2 `classify`)."""
+    t = np.asarray(touch, dtype=bool)
+    if t.ndim != 2 or t.shape[0] < 1:
+        raise ValueError(f"touch mask must be (frames ≥ 1, molecules), got {t.shape}")
+    return np.where(t.all(axis=0), 1, np.where(~t.any(axis=0), 0, -1))
+
+
+def _chunk_parts(traj: Trajectory, models: dict[str, dict], split: list[str],
+                 li_group: np.ndarray | None, r_cut_nm: float | None) -> dict:  # fmt: skip
+    """Per modelled species of one chunk: the per-molecule α and the touch mask for the split
+    (carbonyl) species, only the species sum for the others."""
+    parts = {}
+    for name, mol in traj.system.species.items():
+        if name not in models:
+            continue
+        per_mol = molecule_alpha(traj.positions_nm[:, mol.atoms, :], models[name])
+        if name in split:
+            parts[name] = {"alpha": per_mol, "touch": _touch_mask(traj, mol, li_group, r_cut_nm)}
+        else:
+            parts[name] = {"sum": per_mol.sum(axis=1)}
+    return parts
+
+
+def _block_series(pieces: list[dict]) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
+    """The series of one block from its chunks, with the membership fixed over the block."""
+    series: dict[str, np.ndarray] = {}
+    counts: dict[str, dict] = {}
+    for name, first in pieces[0].items():
+        if "sum" in first:
+            series[name] = np.concatenate([p[name]["sum"] for p in pieces])
+            continue
+        alpha = np.concatenate([p[name]["alpha"] for p in pieces])
+        code = block_membership(np.concatenate([p[name]["touch"] for p in pieces]))
+        series[name] = alpha.sum(axis=1)
+        series[f"{name}:bound"] = alpha[:, code == 1].sum(axis=1)
+        series[f"{name}:free"] = alpha[:, code == 0].sum(axis=1)
+        counts[name] = {key: int(np.sum(code == val))
+                        for key, val in (("bound", 1), ("free", 0), ("mixed", -1))}  # fmt: skip
+    return {"all": sum(series[name] for name in pieces[0]), **series}, counts
+
+
+def _block_slices(n_frames: int, n_blocks: int) -> list[slice]:
+    """The blocks of `raman.raman_spectrum` (`uncertainty.blocks`), each of at least one frame."""
+    if n_blocks < 1 or n_frames // n_blocks < 1:
+        raise ValueError(f"{n_frames} frames cannot be cut into {n_blocks} blocks")
+    return blocks(n_frames, n_blocks)
+
+
+def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, models: dict[str, dict],
+              *, n_blocks: int, li_group: np.ndarray | None, carbonyl_groups: list[str] | None,
+              r_cut_nm: float | None) -> dict:  # fmt: skip
+    """Shared by `system_alpha` and `system_alpha_from_h5md`: one iterable of chunks per block
+    of `_block_slices(n_frames, n_blocks)`."""
+    split = list(carbonyl_groups or [])
+    if (li_group is None) != (r_cut_nm is None):
+        raise ValueError("li_group and r_cut_nm must be given together")
+    if split and li_group is None:
+        raise ValueError("carbonyl_groups needs li_group and r_cut_nm")
+    size = n_frames // n_blocks
+    parts: dict[str, list[np.ndarray]] = {}
+    membership = {name: {"bound": [], "free": [], "mixed": []} for name in split}
+    times: list[np.ndarray] = []
+    system = None
+    for chunks in block_chunks:
+        pieces = []
+        for chunk in chunks:
+            if system is None:
+                system = chunk.system
+                for name, mol in system.species.items():
+                    if name in models:
+                        check_topology(models[name], [system.elements[i] for i in mol.atoms[0]])
+                if not set(models) & set(system.species):
+                    raise ValueError("none of the system's species has a model")
+                missing = [n for n in split if n not in models or n not in system.species]
+                if missing:
+                    raise ValueError(f"split species without a model or not in the system: "
+                                     f"{', '.join(missing)}")  # fmt: skip
+            pieces.append(_chunk_parts(chunk, models, split, li_group, r_cut_nm))
+            times.append(chunk.times_ps)
+        series, counts = _block_series(pieces)
+        for key, value in series.items():
+            parts.setdefault(key, []).append(value)
+        for name, c_block in counts.items():
+            for key, value in c_block.items():
+                membership[name][key].append(value)
+    t = np.concatenate(times)
+    if len(t) != n_blocks * size:
+        raise ValueError(f"read {len(t)} frames, expected {n_blocks} blocks of {size}")
+    return {
+        "series": {key: np.concatenate(value) for key, value in parts.items()},
+        "meta": {
+            "frames": n_blocks * size,
+            "frames_unused": n_frames - n_blocks * size,
+            "dt_ps": float(np.median(np.diff(t))) if len(t) > 1 else None,
+            "n_blocks": n_blocks,
+            "block_frames": size,
+            "r_cut_nm": r_cut_nm,
+            "carbonyl_species": split,
+            "membership": membership,
+            "skipped_species": [n for n in system.species if n not in models],
+            "unused_models": sorted(set(models) - set(system.species)),
+        },
+    }
+
+
+def _frames_of(traj: Trajectory, sel: slice) -> Trajectory:
+    v = traj.velocities_nm_per_ps
+    return dataclasses.replace(
+        traj,
+        steps=traj.steps[sel],
+        times_ps=traj.times_ps[sel],
+        positions_nm=traj.positions_nm[sel],
+        boxes_nm=traj.boxes_nm[sel],
+        velocities_nm_per_ps=None if v is None else v[sel],
+    )
 
 
 def system_alpha(
     traj: Trajectory,
     models: dict[str, dict],
     *,
+    n_blocks: int,
     li_group: np.ndarray | None = None,
     carbonyl_groups: list[str] | None = None,
     r_cut_nm: float | None = None,
 ) -> dict:
-    """α(t) series (frames, 3, 3) in a₀³: "all", one per modelled species, and
-    "<species>:bound"/"<species>:free" for the carbonyl species (instantaneous state, per frame).
+    """α(t) series (frames, 3, 3) in a₀³ of a trajectory in memory, cut into the `n_blocks`
+    blocks of `raman.raman_spectrum`: "all", one per modelled species, and
+    "<species>:bound"/"<species>:free" for the carbonyl species, with the membership fixed per
+    block and mixed molecules dropped (G2, module docstring). Pass the same `n_blocks` to
+    `raman_spectrum`; the series hold n_blocks · (frames // n_blocks) frames, so its blocks are
+    these blocks.
 
-    Species of the system without a model are skipped and listed, models without a matching
-    species likewise. `li_group` and `r_cut_nm` are given together and only with carbonyl
-    groups.
+    Returns {"series": {...}, "meta": {...}}; `meta["membership"][species]` holds the lists
+    "bound", "free" and "mixed" with one count per block. Species of the system without a model
+    are skipped and listed, models without a matching species likewise. `li_group` and
+    `r_cut_nm` are given together and only with carbonyl groups.
     """
-    carbonyl = list(carbonyl_groups or [])
-    if (li_group is None) != (r_cut_nm is None):
-        raise ValueError("li_group and r_cut_nm must be given together")
-    if carbonyl and li_group is None:
-        raise ValueError("carbonyl_groups needs li_group and r_cut_nm")
-    system = traj.system
-    series: dict[str, np.ndarray] = {}
-    skipped, bound_fraction = [], {}
-    for name, mol in system.species.items():
-        if name not in models:
-            skipped.append(name)
-            continue
-        model = models[name]
-        check_topology(model, [system.elements[i] for i in mol.atoms[0]])
-        per_mol = molecule_alpha(traj.positions_nm[:, mol.atoms, :], model)
-        series[name] = per_mol.sum(axis=1)
-        if name in carbonyl:
-            mask = _bound_mask(traj, mol, li_group, r_cut_nm)
-            series[f"{name}:bound"] = np.einsum("fm,fmij->fij", mask.astype(float), per_mol)
-            series[f"{name}:free"] = np.einsum("fm,fmij->fij", (~mask).astype(float), per_mol)
-            bound_fraction[name] = float(mask.mean())
-    if not series:
-        raise ValueError("none of the system's species has a model")
-    total = sum(series[name] for name in system.species if name in models)
-    return {
-        "series": {"all": total, **series},
-        "skipped_species": skipped,
-        "unused_models": sorted(set(models) - set(system.species)),
-        "bound_fraction": bound_fraction,
-    }
+    return _assemble(
+        ([_frames_of(traj, s)] for s in _block_slices(len(traj), n_blocks)),
+        len(traj), models, n_blocks=n_blocks, li_group=li_group,
+        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm,
+    )  # fmt: skip
+
+
+def _n_frames(path: Path | str) -> int:
+    """Number of stored frames of a spec H5MD trajectory (the layout io.read_h5md reads)."""
+    import h5py
+
+    with h5py.File(path, "r") as fh:
+        return int(fh["particles/all/position/step"].shape[0])
+
+
+def system_alpha_from_h5md(
+    path: Path | str,
+    models: dict[str, dict],
+    *,
+    n_blocks: int,
+    chunk_frames: int,
+    li_group: np.ndarray | None = None,
+    carbonyl_groups: list[str] | None = None,
+    r_cut_nm: float | None = None,
+) -> dict:
+    """`system_alpha` of a spec H5MD trajectory, read block by block in chunks of at most
+    `chunk_frames` frames (io.read_h5md_chunks), so the whole trajectory is never in memory.
+
+    Peak memory: one chunk of positions (chunk_frames × atoms × 3 × 8 B), the per-molecule α of
+    the carbonyl species over one block (block frames × molecules × 9 × 8 B; 5000 frames and
+    600 molecules are 0.2 GB), and the series (frames × 9 × 8 B each).
+    """
+    n = _n_frames(path)
+    return _assemble(
+        (read_h5md_chunks(path, chunk_frames=chunk_frames, start=s.start, stop=s.stop)
+         for s in _block_slices(n, n_blocks)),
+        n, models, n_blocks=n_blocks, li_group=li_group,
+        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm,
+    )  # fmt: skip
+
+
+def membership_notes(meta: dict) -> list[str]:
+    """Header notes of the bound/free rule and the counts per block (A10 §5: bias visible)."""
+    if not meta["carbonyl_species"]:
+        return []
+    notes = [
+        "bound/free membership fixed per block (G2; review UnitcellMD#82): bound = a carbonyl O "
+        f"within r_cut = {meta['r_cut_nm']:.6g} nm of a Li in every frame of the block, free = "
+        "in none, mixed = in some; mixed molecules are dropped from <species>:bound and "
+        "<species>:free and stay in <species> and all"
+    ]
+    for name, counts in meta["membership"].items():
+        cells = "; ".join(
+            f"{label} {','.join(str(v) for v in counts[key])}"
+            for key, label in (("bound", "bound"), ("free", "free"), ("mixed", "mixed (dropped)"))
+        )
+        notes.append(f"{name} molecules per block ({meta['n_blocks']} blocks of "
+                     f"{meta['block_frames']} frames): {cells}")  # fmt: skip
+    return notes
 
 
 def write_raman_table(path: Path | str, results: dict[str, dict], *, title: str,
