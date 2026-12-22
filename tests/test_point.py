@@ -82,6 +82,9 @@ def test_every_step_reports_and_d_pm_uses_the_tdf(tmp_path: Path) -> None:
     assert sd["tdf"]["blocks"] == out["tdf"]["TDF_newman"]["blocks"]
     assert sd["tdf"]["mean"] == out["tdf"]["TDF_newman"]["mean"]
     assert sd["D_pm_SOL_m2_per_s"]["mean"] > 0
+    # ucmd-analysis#3: D± takes the TDF's validation state with it (no electrolyte target passed)
+    assert sd["tdf_validation"] == out["tdf"]["_meta"]["validation"]
+    assert sd["tdf_validation"]["electrolyte_target_passed"] is False
     # UnitcellMD#82: with ν_e the volume frame is reported too (synthetic ν_e here)
     c_cm3 = out["transport"]["_meta"]["frames"]["c_e_mol_per_L"] * 1e-3
     assert sd["D_pm_VOL_m2_per_s"]["mean"] == pytest.approx(

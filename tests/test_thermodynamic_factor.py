@@ -235,6 +235,18 @@ def test_the_pipeline_on_an_ideal_electrolyte() -> None:
     assert out["structure_factors"]["species"] == ["ions", "EC", "EMC"]
 
 
+def test_every_tdf_states_that_no_electrolyte_target_has_passed() -> None:
+    """ucmd-analysis#3: no value of ours before a published one is reproduced. Target 1 (Cheng's
+    binary LJ) passed, target 2 (NaCl) was cancelled on 2026-12-08, so an electrolyte TDF goes
+    out with that state in its metadata."""
+    v = thermodynamic_factor(_electrolyte(), "Li", "PF6", k_max_nm=4.0)["_meta"]["validation"]
+    assert v["electrolyte_target_passed"] is False
+    assert "passed" in v["target_1"] and "Cheng 2022" in v["target_1"]
+    assert "cancelled" in v["target_2"] and "2026-12-08" in v["target_2"]
+    assert "not validated" in v["note"]
+    json.dumps(v)
+
+
 @pytest.mark.parametrize("form", ["matrix", "coulomb"])
 def test_fully_bound_ion_pairs_give_one_half(form: str) -> None:
     """An ideal gas of bound pairs has βμ_salt = ln c + const, so ½ dβμ_salt/d ln c = ½. The pairs
@@ -280,5 +292,6 @@ def test_cli(tmp_path: Path, capsys) -> None:
     assert cli.main(["tdf", str(path), "--k-max-per-nm", "4"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["_meta"]["k_max_per_nm"] == 4.0 and out["TDF_newman"]["sem"] > 0
+    assert out["_meta"]["validation"]["electrolyte_target_passed"] is False
     with pytest.raises(SystemExit):
         cli.main(["tdf", str(path)])

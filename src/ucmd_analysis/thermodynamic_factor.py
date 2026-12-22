@@ -10,6 +10,11 @@ gives, with A = B⁻¹, u = A c and w = c·u (Eq. 1 of the note):
 
 The solvents are never lumped: that would let their ratio relax around the ions, which is another
 derivative and biased low. For one solvent the formula is Gee 2011, Eq. 10.
+
+Validation state (`VALIDATION`, copied into every result's `_meta`): target 1 of the design, the
+binary LJ mixture of Cheng 2022, passed; target 2, NaCl in SPC/E, was cancelled on 2026-12-08.
+No electrolyte target has passed, so an electrolyte TDF is not validated against a published
+value (ucmd-analysis#3: none of ours before one is reproduced).
 """
 
 from __future__ import annotations
@@ -23,6 +28,24 @@ from .io import Trajectory
 from .molecules import centres_of_mass
 from .structure_factor import SkSeries, density_modes, partial_sk, s0
 from .uncertainty import blocks, mean_sem
+
+# The published targets of UnitcellMD design A1.7 §4 and where they stand. Update it only with
+# the evidence of a new target (its REPORT.md), never to silence the note.
+VALIDATION = {
+    "electrolyte_target_passed": False,
+    "target_1": (
+        "passed: binary LJ mixture of Cheng 2022 (Fig. 2a), S0_AB -0.4373 +- 0.0017 against "
+        "-0.439 +- 0.004 (validation/a17-lj/REPORT.md); it tests the normalisation, the k -> 0 "
+        "fit and the sampling, not the TDF of a non-ideal mixture"
+    ),
+    "target_2": (
+        "NaCl in SPC/E (Joung-Cheatham): cancelled by the author on 2026-12-08, no result"
+    ),
+    "note": (
+        "no electrolyte target has passed: an electrolyte TDF, and a D_pm from it, are not "
+        "validated against a published value (UnitcellMD design A1.7 section 4, ucmd-analysis#3)"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -131,5 +154,6 @@ def thermodynamic_factor(traj: Trajectory, cation: str, anion: str, *, k_max_nm:
             "block_ps": block_ps, "slowest_mode_tau_ps": tau,
             "c_e_mol_per_L": sp[cation].count / float(volume.mean()) / molar * 1e3,
             "normalisation": "Newman: 1 at infinite dilution (Lehnert 2025 is twice this)",
+            "validation": dict(VALIDATION),
         },
     }  # fmt: skip
