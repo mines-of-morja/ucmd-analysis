@@ -1,7 +1,10 @@
 """Physical constants for the analysis (CODATA 2018, exact SI values; ADR 0001).
 
-The only module with numeric constants. Trajectories are in spec units (nm, ps, amu, e, K);
-transport results are reported in SI (m²/s, S/m) and common lab units (cm²/s, mS/cm).
+The only module with numeric constants. Trajectories are in spec units (nm, ps, amu, e, K).
+Transport results are reported in SI only: D in m²/s, κ in S/m, L_ij in 1/(J m s)
+(`transport`, `diffusion`, `onsager_green_kubo`, `stefan_maxwell`). The Green–Kubo viscosity is
+in Pa s; the `viscosity` command and `analyze_point` add it in mPa s. No result uses the cm²/s
+and mS/cm factors below.
 """
 
 from typing import Final
