@@ -126,9 +126,13 @@ def onsager_green_kubo(traj: Trajectory, temperature_K: float, cation: str, anio
     rows = [_derived(*(per[n][k] for n in pairs), zp, zm) for k in range(n_blocks)]
     gk_blocks = {key: [row[key] for row in rows] for key in _KEYS}
     ein_blocks = {key: ein["_blocks"][key] for key in _KEYS}
-    span = size * dt
+    # the Einstein fit over exactly the lags of the window mean: `slope` truncates start·n and
+    # stop·n, so the fractions lo/(n dt) and hi/(n dt) land one frame early when the frame times
+    # carry rounding (ucmd-analysis#2: 4.99–9.98 ps instead of 5–10 ps)
+    first, last = np.flatnonzero((lags >= lo - 1e-9) & (lags <= hi + 1e-9))[[0, -1]]
     same = transport(traj, temperature_K, cation, anion, n_blocks=n_blocks, charges=charges,
-                     window=FitWindow(lo / span, hi / span), keep_blocks=True)  # fmt: skip
+                     window=FitWindow((first + 0.5) / size, (last + 1.5) / size),
+                     keep_blocks=True)  # fmt: skip
     same_blocks = {key: same["_blocks"][key] for key in _KEYS}
     mid = 0.5 * (lo + hi)
     plateau = {}
