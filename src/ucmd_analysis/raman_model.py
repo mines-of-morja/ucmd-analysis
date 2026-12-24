@@ -24,6 +24,12 @@ Design: UnitcellMD docs/design/A10-raman.md §2 (model), §3 (model file), §5 (
   end are not used. The counts of bound, free and mixed molecules per block are returned in
   `meta["membership"]` and written into the table header, so the bias stays visible.
   A10 §5 proposed the state at each block's time origin instead; the review replaced it.
+- **Totals, and blocks without a member:** `<species>:bound` and `<species>:free` are sums over
+  the members of each block, not per-molecule means (G2 averaged per molecule). A class with no
+  member in a block is a sum over no molecule, α ≡ 0 there: the total of no molecule, which is
+  the correct value of a total and stays in the spectrum's block means (leaving it out would
+  raise the mean total by n_blocks / n_nonempty). The header names such blocks, and
+  `raman.band` leaves them out of its per-block ratio ρ, where they would be 0/0.
 - Species without a model are skipped and listed; they contribute nothing to α.
 """
 
@@ -348,6 +354,16 @@ def membership_notes(meta: dict) -> list[str]:
         )
         notes.append(f"{name} molecules per block ({meta['n_blocks']} blocks of "
                      f"{meta['block_frames']} frames): {cells}")  # fmt: skip
+    for name, counts in meta["membership"].items():
+        for key in ("bound", "free"):
+            empty = [str(k) for k, v in enumerate(counts[key]) if v == 0]
+            if empty:
+                notes.append(
+                    f"{name}:{key} has no member in block(s) {', '.join(empty)} (from 0): the "
+                    "series is a total, so its spectrum there is the total of no molecule, 0, "
+                    "and stays in the block means; per-block ratios (raman.band ρ) leave such "
+                    "blocks out (A10 §5, point 4)"
+                )
     return notes
 
 

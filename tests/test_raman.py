@@ -9,6 +9,8 @@ off-diagonal column matches I_VH only after averaging over orientations.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 
@@ -102,3 +104,47 @@ def test_harmonic_column_is_the_classical_one_times_the_factor():
     qc = harmonic_correction(res["wavenumber_cm"], T)
     assert res["harmonic"]["I_VV"]["mean"] == pytest.approx(
         res["classical"]["I_VV"]["mean"] * qc, rel=1e-12, abs=1e-15)  # fmt: skip
+
+
+def test_empty_block_enters_the_totals_as_zero_and_leaves_the_ratio():
+    """A10 §5 point 4. The bound/free series of `raman_model` are totals over the members of a
+    block; a block with no member is a sum over no molecule, α ≡ 0. Its spectrum is the total
+    of no molecule, zero, and that zero belongs in the block mean of a total: with one molecule
+    present in 3 of 4 blocks the mean band area is 3/4 of one molecule's. The depolarization
+    ratio is a ratio per block, 0/0 for such a block: it is left out and counted, not entered
+    as a number (before this test the 0/0 made the mean NaN with only a RuntimeWarning)."""
+    alpha = _mode(4000, np.eye(3))
+    alpha[1000:2000] = 0.0  # block 1 of 4: no member
+    res = raman_spectrum(alpha, DT, T, max_lag_ps=1.0, n_blocks=4)
+    assert res["empty_blocks"] == [1]
+    assert not np.any(res["blocks"]["I_VV"][1])
+    assert any("block(s) 1" in note for note in res["notes"])
+    iso, vh, rho = _expected()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no 0/0 anywhere
+        b = band(res, 900.0, 1100.0)
+    assert b["I_iso"]["mean"] == pytest.approx(0.75 * iso, rel=0.02)
+    assert b["I_VV"]["mean"] == pytest.approx(0.75 * (iso + 4 / 3 * vh), rel=0.02)
+    r = b["depolarization_ratio"]
+    assert r["n_blocks"] == 3 and r["empty_blocks"] == [1]
+    assert r["mean"] == pytest.approx(rho, rel=0.02)
+    keep = [0, 2, 3]
+    nu = res["wavenumber_cm"]
+    w = (nu >= 900.0) & (nu <= 1100.0)
+    vh_k, vv_k = (res["blocks"][key][keep][:, w].sum(axis=1) for key in ("I_VH", "I_VV"))
+    per = vh_k / vv_k
+    assert r["mean"] == pytest.approx(per.mean(), rel=1e-12)
+
+
+def test_no_empty_block_keeps_the_ratio_over_all_blocks():
+    res = raman_spectrum(_mode(4000, np.eye(3)), DT, T, max_lag_ps=1.0, n_blocks=4)
+    assert res["empty_blocks"] == []
+    r = band(res, 900.0, 1100.0)["depolarization_ratio"]
+    assert r["n_blocks"] == 4 and r["empty_blocks"] == []
+
+
+def test_ratio_of_a_series_without_any_member_is_refused():
+    res = raman_spectrum(np.zeros((4000, 3, 3)), DT, T, max_lag_ps=1.0, n_blocks=4)
+    assert res["empty_blocks"] == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="no member"):
+        band(res, 900.0, 1100.0)
