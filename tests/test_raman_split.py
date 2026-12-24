@@ -11,6 +11,9 @@ so a Li touches only its own molecule.
   `<species>:bound` without a member in block 1. The series are totals, so the block is a sum
   over no molecule (α ≡ 0); the header names it, the totals keep it, and the depolarization
   ratio of `raman.band` leaves it out.
+- Point 2: two carbonyl species CA and CB, each Li at 0.33 nm all the time. One cutoff of
+  0.30 nm for both (today's pooled rule) makes both free; per-species cutoffs CA 0.35 nm,
+  CB 0.30 nm make CA bound and CB free. The values are test inputs, not physical parameters.
 """
 
 from __future__ import annotations
@@ -199,3 +202,124 @@ def test_cli_names_the_empty_block(tmp_path: Path, capsys):
     notes = [ln for ln in (tmp_path / "run-raman.tsv").read_text(encoding="utf-8").splitlines()
              if ln.startswith("# note:")]  # fmt: skip
     assert any("CA:bound" in ln and "no member" in ln and "block(s) 1" in ln for ln in notes)
+
+
+# Point 2: per-species cutoffs. Both Li at 0.33 nm from their molecule's carbonyl O.
+STEADY_LI = [np.full(N_FRAMES, 0.33), np.full(N_FRAMES, 0.33)]
+ALL_FREE = {"bound": [0] * 4, "free": [1] * 4, "mixed": [0] * 4}
+ALL_BOUND = {"bound": [1] * 4, "free": [0] * 4, "mixed": [0] * 4}
+
+
+def _two_species():
+    pos, boxes, alpha, doc = _system(["CA", "CB"], STEADY_LI)
+    traj = _traj(pos, boxes, doc)
+    models = {name: _model(name, SITE[name]) for name in ("CA", "CB")}
+    kw = {"n_blocks": N_BLOCKS, "li_group": traj.system.atoms_where("Li", "Li"),
+          "carbonyl_groups": ["CA", "CB"]}  # fmt: skip
+    return traj, models, kw, alpha
+
+
+def test_per_species_cutoffs_classify_each_species_by_its_own():
+    traj, models, kw, alpha = _two_species()
+    pooled = rm.system_alpha(traj, models, r_cut_nm=0.30, **kw)
+    assert pooled["meta"]["membership"] == {"CA": ALL_FREE, "CB": ALL_FREE}
+    assert pooled["meta"]["r_cut_nm_per_species"] == {"CA": 0.30, "CB": 0.30}
+    own = rm.system_alpha(traj, models, r_cut_nm={"CA": 0.35, "CB": 0.30}, **kw)
+    assert own["meta"]["membership"] == {"CA": ALL_BOUND, "CB": ALL_FREE}
+    assert own["meta"]["r_cut_nm_per_species"] == {"CA": 0.35, "CB": 0.30}
+    assert own["series"]["CA:bound"] == pytest.approx(alpha[:, 0], rel=1e-10)
+    assert own["series"]["CB:free"] == pytest.approx(alpha[:, 1], rel=1e-10)
+    assert not np.any(own["series"]["CA:free"]) and not np.any(own["series"]["CB:bound"])
+    notes = rm.membership_notes(own["meta"])
+    assert any("r_cut per species" in n and "CA 0.35" in n and "CB 0.3" in n for n in notes)
+    # the same value for every species is today's single cutoff, to the bit
+    same = rm.system_alpha(traj, models, r_cut_nm={"CA": 0.30, "CB": 0.30}, **kw)
+    assert same["meta"]["membership"] == pooled["meta"]["membership"]
+    for key, value in pooled["series"].items():
+        assert np.array_equal(same["series"][key], value), key
+
+
+def test_per_species_cutoffs_must_name_every_split_species_and_no_other():
+    traj, models, kw, _ = _two_species()
+    with pytest.raises(ValueError, match="no r_cut for split species: CB"):
+        rm.system_alpha(traj, models, r_cut_nm={"CA": 0.35}, **kw)
+    with pytest.raises(ValueError, match="not split: XX"):
+        rm.system_alpha(traj, models, r_cut_nm={"CA": 0.35, "CB": 0.3, "XX": 0.3}, **kw)
+    with pytest.raises(ValueError, match="finite and positive: CA"):
+        rm.system_alpha(traj, models, r_cut_nm={"CA": -0.35, "CB": 0.3}, **kw)
+
+
+@pytest.fixture
+def two_species_files(tmp_path: Path) -> list[str]:
+    pos, boxes, _, doc = _system(["CA", "CB"], STEADY_LI)
+    _write_h5md(tmp_path / "t.h5", pos, boxes, doc)
+    args = ["raman", str(tmp_path / "t.h5"), "--temperature-K", "298.15", "--max-lag-ps", "0.5",
+            "--n-blocks", str(N_BLOCKS)]  # fmt: skip
+    for name in ("CA", "CB"):
+        _write_model(tmp_path / f"{name}.npz", _model(name, SITE[name]))
+        args += ["--model", f"{name}={tmp_path / f'{name}.npz'}"]
+    return args
+
+
+def test_cli_per_species_cutoffs(two_species_files, tmp_path: Path, capsys):
+    rc = cli.main([*two_species_files, "--r-cut-nm", "CA=0.35", "--r-cut-nm", "CB=0.30",
+                   "--out-prefix", str(tmp_path / "run")])  # fmt: skip
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["membership"] == {"CA": ALL_BOUND, "CB": ALL_FREE}
+    assert out["r_cut_nm"] is None
+    assert out["r_cut_nm_per_species"] == {"CA": 0.35, "CB": 0.30}
+    assert out["r_cut_how"] == {"CA": "given", "CB": "given"}
+    text = (tmp_path / "run-raman.tsv").read_text(encoding="utf-8")
+    assert "# note: r_cut_nm per species: CA = 0.35 (given); CB = 0.3 (given)" in text
+
+
+def test_cli_single_cutoff_is_unchanged(two_species_files, capsys):
+    assert cli.main([*two_species_files, "--r-cut-nm", "0.30"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["membership"] == {"CA": ALL_FREE, "CB": ALL_FREE}
+    assert out["r_cut_nm"] == 0.30
+    assert out["r_cut_nm_per_species"] == {"CA": 0.30, "CB": 0.30}
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        (["0.3", "CA=0.35"], "not both"),
+        (["CA=0.35"], "no value for the carbonyl species CB"),
+        (["0.3", "0.4"], "one value"),
+        (["CA=0.35", "CA=0.3", "CB=0.3"], "twice: CA"),
+        (["CA=0.35", "CB=0.3", "XX=0.3"], "XX"),
+    ],
+)
+def test_cli_refuses_ambiguous_cutoffs(two_species_files, capsys, values, message):
+    argv = list(two_species_files)
+    for v in values:
+        argv += ["--r-cut-nm", v]
+    with pytest.raises(SystemExit):
+        cli.main(argv)
+    assert message in capsys.readouterr().err
+
+
+def test_cli_auto_pooled_and_per_species(two_species_files, capsys, monkeypatch):
+    """`auto` alone pools the carbonyl O of all species (today); `SPECIES=auto` takes only that
+    species' carbonyl O. Atoms: CA = C 0, O 1; CB = C 2, O 3; Li 4, 5."""
+    calls = []
+
+    def fake(traj, a, b, value):
+        calls.append((a.tolist(), b.tolist(), value))
+        return 0.35 if value == "auto" else float(value)
+
+    monkeypatch.setattr(cli, "_r_cut", fake)
+    assert cli.main([*two_species_files, "--r-cut-nm", "auto"]) == 0
+    assert calls == [([4, 5], [1, 3], "auto")]
+    assert json.loads(capsys.readouterr().out)["r_cut_how"] == {
+        "CA": "auto: first minimum of the pooled g(Li–O(carbonyl))",
+        "CB": "auto: first minimum of the pooled g(Li–O(carbonyl))",
+    }
+    calls.clear()
+    assert cli.main([*two_species_files, "--r-cut-nm", "CA=auto", "--r-cut-nm", "CB=0.30"]) == 0
+    assert calls == [([4, 5], [1], "auto"), ([4, 5], [3], "0.30")]
+    out = json.loads(capsys.readouterr().out)
+    assert out["membership"] == {"CA": ALL_BOUND, "CB": ALL_FREE}
+    assert out["r_cut_how"]["CA"] == "auto: first minimum of g(Li–O(carbonyl)) of CA alone"

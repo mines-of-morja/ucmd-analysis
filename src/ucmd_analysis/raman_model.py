@@ -24,6 +24,10 @@ Design: UnitcellMD docs/design/A10-raman.md §2 (model), §3 (model file), §5 (
   end are not used. The counts of bound, free and mixed molecules per block are returned in
   `meta["membership"]` and written into the table header, so the bias stays visible.
   A10 §5 proposed the state at each block's time origin instead; the review replaced it.
+- **Cutoff:** `r_cut_nm` is one number for every carbonyl species (A10 §5 as built: the CLI's
+  `auto` is the first minimum of the g(Li–O) pooled over them) or a dict with one number per
+  split species (G2 took one first minimum per species; A10 §5, open point 2). A dict names
+  exactly the split species; nothing is filled in.
 - **Totals, and blocks without a member:** `<species>:bound` and `<species>:free` are sums over
   the members of each block, not per-molecule means (G2 averaged per molecule). A class with no
   member in a block is a sum over no molecule, α ≡ 0 there: the total of no molecule, which is
@@ -165,17 +169,39 @@ def block_membership(touch: np.ndarray) -> np.ndarray:
     return np.where(t.all(axis=0), 1, np.where(~t.any(axis=0), 0, -1))
 
 
+def _cuts_per_species(split: list[str], r_cut_nm: float | dict[str, float] | None,
+                      ) -> dict[str, float]:  # fmt: skip
+    """r_cut in nm per split species: one number for all, or a dict that names exactly the
+    split species (A10 §5, open point 2). No value is filled in for a missing species."""
+    if r_cut_nm is None:
+        return {}
+    if isinstance(r_cut_nm, dict):
+        missing = [name for name in split if name not in r_cut_nm]
+        if missing:
+            raise ValueError(f"no r_cut for split species: {', '.join(missing)}")
+        extra = sorted(set(r_cut_nm) - set(split))
+        if extra:
+            raise ValueError(f"r_cut given for species that are not split: {', '.join(extra)}")
+        cuts = {name: float(r_cut_nm[name]) for name in split}
+    else:
+        cuts = {name: float(r_cut_nm) for name in split}
+    bad = [name for name, v in cuts.items() if not (np.isfinite(v) and v > 0)]
+    if bad:
+        raise ValueError(f"r_cut must be finite and positive: {', '.join(bad)}")
+    return cuts
+
+
 def _chunk_parts(traj: Trajectory, models: dict[str, dict], split: list[str],
-                 li_group: np.ndarray | None, r_cut_nm: float | None) -> dict:  # fmt: skip
+                 li_group: np.ndarray | None, cuts: dict[str, float]) -> dict:  # fmt: skip
     """Per modelled species of one chunk: the per-molecule α and the touch mask for the split
-    (carbonyl) species, only the species sum for the others."""
+    (carbonyl) species, each with its own r_cut, only the species sum for the others."""
     parts = {}
     for name, mol in traj.system.species.items():
         if name not in models:
             continue
         per_mol = molecule_alpha(traj.positions_nm[:, mol.atoms, :], models[name])
         if name in split:
-            parts[name] = {"alpha": per_mol, "touch": _touch_mask(traj, mol, li_group, r_cut_nm)}
+            parts[name] = {"alpha": per_mol, "touch": _touch_mask(traj, mol, li_group, cuts[name])}
         else:
             parts[name] = {"sum": per_mol.sum(axis=1)}
     return parts
@@ -208,7 +234,7 @@ def _block_slices(n_frames: int, n_blocks: int) -> list[slice]:
 
 def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, models: dict[str, dict],
               *, n_blocks: int, li_group: np.ndarray | None, carbonyl_groups: list[str] | None,
-              r_cut_nm: float | None) -> dict:  # fmt: skip
+              r_cut_nm: float | dict[str, float] | None) -> dict:  # fmt: skip
     """Shared by `system_alpha` and `system_alpha_from_h5md`: one iterable of chunks per block
     of `_block_slices(n_frames, n_blocks)`."""
     split = list(carbonyl_groups or [])
@@ -216,6 +242,7 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
         raise ValueError("li_group and r_cut_nm must be given together")
     if split and li_group is None:
         raise ValueError("carbonyl_groups needs li_group and r_cut_nm")
+    cuts = _cuts_per_species(split, r_cut_nm)
     size = n_frames // n_blocks
     parts: dict[str, list[np.ndarray]] = {}
     membership = {name: {"bound": [], "free": [], "mixed": []} for name in split}
@@ -235,7 +262,7 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
                 if missing:
                     raise ValueError(f"split species without a model or not in the system: "
                                      f"{', '.join(missing)}")  # fmt: skip
-            pieces.append(_chunk_parts(chunk, models, split, li_group, r_cut_nm))
+            pieces.append(_chunk_parts(chunk, models, split, li_group, cuts))
             times.append(chunk.times_ps)
         series, counts = _block_series(pieces)
         for key, value in series.items():
@@ -255,6 +282,7 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
             "n_blocks": n_blocks,
             "block_frames": size,
             "r_cut_nm": r_cut_nm,
+            "r_cut_nm_per_species": cuts,
             "carbonyl_species": split,
             "membership": membership,
             "skipped_species": [n for n in system.species if n not in models],
@@ -282,7 +310,7 @@ def system_alpha(
     n_blocks: int,
     li_group: np.ndarray | None = None,
     carbonyl_groups: list[str] | None = None,
-    r_cut_nm: float | None = None,
+    r_cut_nm: float | dict[str, float] | None = None,
 ) -> dict:
     """α(t) series (frames, 3, 3) in a₀³ of a trajectory in memory, cut into the `n_blocks`
     blocks of `raman.raman_spectrum`: "all", one per modelled species, and
@@ -294,7 +322,9 @@ def system_alpha(
     Returns {"series": {...}, "meta": {...}}; `meta["membership"][species]` holds the lists
     "bound", "free" and "mixed" with one count per block. Species of the system without a model
     are skipped and listed, models without a matching species likewise. `li_group` and
-    `r_cut_nm` are given together and only with carbonyl groups.
+    `r_cut_nm` are given together and only with carbonyl groups. `r_cut_nm` is one number for
+    all carbonyl groups or a dict with one per group (module docstring, "Cutoff");
+    `meta["r_cut_nm_per_species"]` holds the value used for each.
     """
     return _assemble(
         ([_frames_of(traj, s)] for s in _block_slices(len(traj), n_blocks)),
@@ -319,7 +349,7 @@ def system_alpha_from_h5md(
     chunk_frames: int,
     li_group: np.ndarray | None = None,
     carbonyl_groups: list[str] | None = None,
-    r_cut_nm: float | None = None,
+    r_cut_nm: float | dict[str, float] | None = None,
 ) -> dict:
     """`system_alpha` of a spec H5MD trajectory, read block by block in chunks of at most
     `chunk_frames` frames (io.read_h5md_chunks), so the whole trajectory is never in memory.
@@ -341,11 +371,16 @@ def membership_notes(meta: dict) -> list[str]:
     """Header notes of the bound/free rule and the counts per block (A10 §5: bias visible)."""
     if not meta["carbonyl_species"]:
         return []
+    cuts = meta["r_cut_nm_per_species"]
+    if len(set(cuts.values())) == 1:
+        cut = f"r_cut = {next(iter(cuts.values())):.6g} nm"
+    else:
+        cut = "r_cut per species (nm): " + ", ".join(f"{n} {v:.6g}" for n, v in cuts.items())
     notes = [
         "bound/free membership fixed per block (G2; review UnitcellMD#82): bound = a carbonyl O "
-        f"within r_cut = {meta['r_cut_nm']:.6g} nm of a Li in every frame of the block, free = "
-        "in none, mixed = in some; mixed molecules are dropped from <species>:bound and "
-        "<species>:free and stay in <species> and all"
+        "within r_cut of a Li in every frame of the block, free = in none, mixed = in some; "
+        "mixed molecules are dropped from <species>:bound and <species>:free and stay in "
+        f"<species> and all; {cut}"
     ]
     for name, counts in meta["membership"].items():
         cells = "; ".join(
