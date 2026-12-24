@@ -28,6 +28,10 @@ Design: UnitcellMD docs/design/A10-raman.md §2 (model), §3 (model file), §5 (
   `auto` is the first minimum of the g(Li–O) pooled over them) or a dict with one number per
   split species (G2 took one first minimum per species; A10 §5, open point 2). A dict names
   exactly the split species; nothing is filled in.
+- **Other contact sites (optional):** `split_sites` adds species split by another site, e.g.
+  {"PF6": ("P", None)} for G2's PF₆⁻ rule (paired if its P is within the Li–P contact cutoff;
+  A10 §5, open point 3). bound then means "in contact with a Li in every frame of the block"
+  (for PF₆⁻ a contact ion pair). Without it nothing but the carbonyl species is split.
 - **Totals, and blocks without a member:** `<species>:bound` and `<species>:free` are sums over
   the members of each block, not per-molecule means (G2 averaged per molecule). A class with no
   member in a block is a sum over no molecule, α ≡ 0 there: the total of no molecule, which is
@@ -143,13 +147,23 @@ def molecule_alpha(x_nm: np.ndarray, model: dict) -> np.ndarray:
     return np.einsum("...ia,...ab,...jb->...ij", rot, alpha, rot)
 
 
-def _touch_mask(traj: Trajectory, mol: Molecules, li_group: np.ndarray,
-                r_cut_nm: float) -> np.ndarray:  # fmt: skip
-    """(frames, molecules) bool: some Li within r_cut of one of the molecule's carbonyl O atoms
-    in that frame (A10 §5). Membership is decided from it per block (`block_membership`)."""
-    o = traj.system.atoms_where(mol.name, "O", bonded=1)
+CARBONYL_SITE = ("O", 1)  # element, bonds: the carbonyl O (an O with exactly one bond)
+
+
+def _site_text(site: tuple[str, int | None]) -> str:
+    return site[0] if site[1] is None else f"{site[0]}:{site[1]}"
+
+
+def _touch_mask(traj: Trajectory, mol: Molecules, li_group: np.ndarray, r_cut_nm: float,
+                site: tuple[str, int | None] = CARBONYL_SITE) -> np.ndarray:  # fmt: skip
+    """(frames, molecules) bool: some Li within r_cut of one of the molecule's contact-site atoms
+    (by default its carbonyl O atoms) in that frame (A10 §5). Membership is decided from it per
+    block (`block_membership`)."""
+    o = traj.system.atoms_where(mol.name, site[0], bonded=site[1])
     if not len(o):
-        raise ValueError(f"{mol.name}: no carbonyl O (an O with exactly one bond)")
+        if site == CARBONYL_SITE:
+            raise ValueError(f"{mol.name}: no carbonyl O (an O with exactly one bond)")
+        raise ValueError(f"{mol.name}: no contact site {_site_text(site)}")
     owner = np.empty(traj.system.n_atoms, dtype=np.int64)
     owner[mol.atoms.ravel()] = np.repeat(np.arange(mol.count), mol.atoms.shape[1])
     o_mol = owner[o]
@@ -191,17 +205,18 @@ def _cuts_per_species(split: list[str], r_cut_nm: float | dict[str, float] | Non
     return cuts
 
 
-def _chunk_parts(traj: Trajectory, models: dict[str, dict], split: list[str],
+def _chunk_parts(traj: Trajectory, models: dict[str, dict], sites: dict[str, tuple],
                  li_group: np.ndarray | None, cuts: dict[str, float]) -> dict:  # fmt: skip
     """Per modelled species of one chunk: the per-molecule α and the touch mask for the split
-    (carbonyl) species, each with its own r_cut, only the species sum for the others."""
+    species, each with its own site and r_cut, only the species sum for the others."""
     parts = {}
     for name, mol in traj.system.species.items():
         if name not in models:
             continue
         per_mol = molecule_alpha(traj.positions_nm[:, mol.atoms, :], models[name])
-        if name in split:
-            parts[name] = {"alpha": per_mol, "touch": _touch_mask(traj, mol, li_group, cuts[name])}
+        if name in sites:
+            touch = _touch_mask(traj, mol, li_group, cuts[name], sites[name])
+            parts[name] = {"alpha": per_mol, "touch": touch}
         else:
             parts[name] = {"sum": per_mol.sum(axis=1)}
     return parts
@@ -234,14 +249,17 @@ def _block_slices(n_frames: int, n_blocks: int) -> list[slice]:
 
 def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, models: dict[str, dict],
               *, n_blocks: int, li_group: np.ndarray | None, carbonyl_groups: list[str] | None,
-              r_cut_nm: float | dict[str, float] | None) -> dict:  # fmt: skip
+              r_cut_nm: float | dict[str, float] | None,
+              split_sites: dict[str, tuple[str, int | None]] | None) -> dict:  # fmt: skip
     """Shared by `system_alpha` and `system_alpha_from_h5md`: one iterable of chunks per block
     of `_block_slices(n_frames, n_blocks)`."""
-    split = list(carbonyl_groups or [])
+    sites = {name: CARBONYL_SITE for name in carbonyl_groups or []}
+    sites.update({name: (str(el), b) for name, (el, b) in (split_sites or {}).items()})
+    split = list(sites)
     if (li_group is None) != (r_cut_nm is None):
         raise ValueError("li_group and r_cut_nm must be given together")
     if split and li_group is None:
-        raise ValueError("carbonyl_groups needs li_group and r_cut_nm")
+        raise ValueError("a bound/free split needs li_group and r_cut_nm")
     cuts = _cuts_per_species(split, r_cut_nm)
     size = n_frames // n_blocks
     parts: dict[str, list[np.ndarray]] = {}
@@ -262,7 +280,7 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
                 if missing:
                     raise ValueError(f"split species without a model or not in the system: "
                                      f"{', '.join(missing)}")  # fmt: skip
-            pieces.append(_chunk_parts(chunk, models, split, li_group, cuts))
+            pieces.append(_chunk_parts(chunk, models, sites, li_group, cuts))
             times.append(chunk.times_ps)
         series, counts = _block_series(pieces)
         for key, value in series.items():
@@ -283,7 +301,8 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
             "block_frames": size,
             "r_cut_nm": r_cut_nm,
             "r_cut_nm_per_species": cuts,
-            "carbonyl_species": split,
+            "carbonyl_species": list(carbonyl_groups or []),
+            "split_sites": {name: _site_text(site) for name, site in sites.items()},
             "membership": membership,
             "skipped_species": [n for n in system.species if n not in models],
             "unused_models": sorted(set(models) - set(system.species)),
@@ -311,6 +330,7 @@ def system_alpha(
     li_group: np.ndarray | None = None,
     carbonyl_groups: list[str] | None = None,
     r_cut_nm: float | dict[str, float] | None = None,
+    split_sites: dict[str, tuple[str, int | None]] | None = None,
 ) -> dict:
     """α(t) series (frames, 3, 3) in a₀³ of a trajectory in memory, cut into the `n_blocks`
     blocks of `raman.raman_spectrum`: "all", one per modelled species, and
@@ -323,13 +343,15 @@ def system_alpha(
     "bound", "free" and "mixed" with one count per block. Species of the system without a model
     are skipped and listed, models without a matching species likewise. `li_group` and
     `r_cut_nm` are given together and only with carbonyl groups. `r_cut_nm` is one number for
-    all carbonyl groups or a dict with one per group (module docstring, "Cutoff");
-    `meta["r_cut_nm_per_species"]` holds the value used for each.
+    all split species or a dict with one per species (module docstring, "Cutoff");
+    `meta["r_cut_nm_per_species"]` holds the value used for each. `split_sites` adds species
+    split by another contact site, {species: (element, bonds or None)}, e.g. {"PF6": ("P",
+    None)} (module docstring, "Other contact sites"); by default only carbonyl groups are split.
     """
     return _assemble(
         ([_frames_of(traj, s)] for s in _block_slices(len(traj), n_blocks)),
         len(traj), models, n_blocks=n_blocks, li_group=li_group,
-        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm,
+        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm, split_sites=split_sites,
     )  # fmt: skip
 
 
@@ -350,6 +372,7 @@ def system_alpha_from_h5md(
     li_group: np.ndarray | None = None,
     carbonyl_groups: list[str] | None = None,
     r_cut_nm: float | dict[str, float] | None = None,
+    split_sites: dict[str, tuple[str, int | None]] | None = None,
 ) -> dict:
     """`system_alpha` of a spec H5MD trajectory, read block by block in chunks of at most
     `chunk_frames` frames (io.read_h5md_chunks), so the whole trajectory is never in memory.
@@ -363,21 +386,26 @@ def system_alpha_from_h5md(
         (read_h5md_chunks(path, chunk_frames=chunk_frames, start=s.start, stop=s.stop)
          for s in _block_slices(n, n_blocks)),
         n, models, n_blocks=n_blocks, li_group=li_group,
-        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm,
+        carbonyl_groups=carbonyl_groups, r_cut_nm=r_cut_nm, split_sites=split_sites,
     )  # fmt: skip
 
 
 def membership_notes(meta: dict) -> list[str]:
     """Header notes of the bound/free rule and the counts per block (A10 §5: bias visible)."""
-    if not meta["carbonyl_species"]:
+    if not meta["membership"]:
         return []
     cuts = meta["r_cut_nm_per_species"]
     if len(set(cuts.values())) == 1:
         cut = f"r_cut = {next(iter(cuts.values())):.6g} nm"
     else:
         cut = "r_cut per species (nm): " + ", ".join(f"{n} {v:.6g}" for n, v in cuts.items())
+    other = {n: v for n, v in meta["split_sites"].items() if v != _site_text(CARBONYL_SITE)}
+    site = "a carbonyl O"
+    if other:
+        site = ("a contact site (carbonyl O; " + "; ".join(f"{n}: {v}" for n, v in other.items())
+                + ")")  # fmt: skip
     notes = [
-        "bound/free membership fixed per block (G2; review UnitcellMD#82): bound = a carbonyl O "
+        f"bound/free membership fixed per block (G2; review UnitcellMD#82): bound = {site} "
         "within r_cut of a Li in every frame of the block, free = in none, mixed = in some; "
         "mixed molecules are dropped from <species>:bound and <species>:free and stay in "
         f"<species> and all; {cut}"

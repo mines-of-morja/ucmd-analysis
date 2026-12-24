@@ -14,6 +14,9 @@ so a Li touches only its own molecule.
 - Point 2: two carbonyl species CA and CB, each Li at 0.33 nm all the time. One cutoff of
   0.30 nm for both (today's pooled rule) makes both free; per-species cutoffs CA 0.35 nm,
   CB 0.30 nm make CA bound and CB free. The values are test inputs, not physical parameters.
+- Point 3: an anion-like species PX (F–P, no O) is split by the Li–P contact only when asked
+  (`split_sites`, CLI `--split-site PX:P`), with its own explicit cutoff; its Li is at 0.40 nm
+  in blocks 0–1 and 0.60 nm in blocks 2–3, so with r_cut 0.45 nm it is bound, then free.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ N_FRAMES = N_BLOCKS * SIZE
 R0_NM, AMP_NM, BOX_NM = 0.12, 0.003, 9.0
 ALPHA0 = np.diag([8.0, 8.0, 9.5])  # a₀³, axisymmetric about the bond (z)
 D = np.diag([0.2, 0.2, 1.4])  # ∂α/∂Q in a₀², Q the bond length
-SITE = {"CA": ("C", "O"), "CB": ("C", "O")}  # (other atom, site atom) per species
+SITE = {"CA": ("C", "O"), "CB": ("C", "O"), "PX": ("F", "P")}  # (other atom, site atom)
 
 
 def _rotation(seed: int) -> np.ndarray:
@@ -323,3 +326,98 @@ def test_cli_auto_pooled_and_per_species(two_species_files, capsys, monkeypatch)
     out = json.loads(capsys.readouterr().out)
     assert out["membership"] == {"CA": ALL_BOUND, "CB": ALL_FREE}
     assert out["r_cut_how"]["CA"] == "auto: first minimum of g(Li–O(carbonyl)) of CA alone"
+
+
+# Point 3: an anion-like PX split by its P only when asked. CA's Li at 0.2 nm all the time.
+PAIR_LI = [np.full(N_FRAMES, 0.2), np.repeat([0.40, 0.40, 0.60, 0.60], SIZE)]
+PX_SPLIT = {"bound": [1, 1, 0, 0], "free": [0, 0, 1, 1], "mixed": [0] * 4}
+
+
+def _with_anion():
+    pos, boxes, alpha, doc = _system(["CA", "PX"], PAIR_LI)
+    traj = _traj(pos, boxes, doc)
+    models = {name: _model(name, SITE[name]) for name in ("CA", "PX")}
+    return traj, models, alpha
+
+
+def test_anion_split_by_its_p_only_when_asked():
+    traj, models, alpha = _with_anion()
+    kw = {"n_blocks": N_BLOCKS, "li_group": traj.system.atoms_where("Li", "Li"),
+          "carbonyl_groups": ["CA"]}  # fmt: skip
+    default = rm.system_alpha(traj, models, r_cut_nm=0.3, **kw)
+    assert sorted(default["series"]) == ["CA", "CA:bound", "CA:free", "PX", "all"]
+    assert default["meta"]["membership"] == {"CA": ALL_BOUND}
+    split = rm.system_alpha(traj, models, r_cut_nm={"CA": 0.3, "PX": 0.45},
+                            split_sites={"PX": ("P", None)}, **kw)  # fmt: skip
+    assert split["meta"]["membership"] == {"CA": ALL_BOUND, "PX": PX_SPLIT}
+    assert split["meta"]["split_sites"] == {"CA": "O:1", "PX": "P"}
+    assert split["meta"]["carbonyl_species"] == ["CA"]
+    px_bound, px_free = split["series"]["PX:bound"], split["series"]["PX:free"]
+    assert px_bound[: 2 * SIZE] == pytest.approx(alpha[: 2 * SIZE, 1], rel=1e-10)
+    assert not np.any(px_bound[2 * SIZE :]) and not np.any(px_free[: 2 * SIZE])
+    assert px_free[2 * SIZE :] == pytest.approx(alpha[2 * SIZE :, 1], rel=1e-10)
+    for key in default["series"]:  # the rest does not change
+        assert np.array_equal(split["series"][key], default["series"][key]), key
+    notes = rm.membership_notes(split["meta"])
+    assert any("contact site" in n and "PX: P" in n for n in notes)
+
+
+def test_anion_split_refusals():
+    traj, models, _ = _with_anion()
+    kw = {"n_blocks": N_BLOCKS, "li_group": traj.system.atoms_where("Li", "Li")}
+    with pytest.raises(ValueError, match="PX: no contact site S"):
+        rm.system_alpha(traj, models, r_cut_nm={"PX": 0.45}, split_sites={"PX": ("S", None)},
+                        **kw)  # fmt: skip
+    with pytest.raises(ValueError, match="no r_cut for split species: PX"):
+        rm.system_alpha(traj, models, r_cut_nm={"CA": 0.3}, carbonyl_groups=["CA"],
+                        split_sites={"PX": ("P", None)}, **kw)  # fmt: skip
+    with pytest.raises(ValueError, match="needs li_group and r_cut_nm"):
+        rm.system_alpha(traj, models, n_blocks=N_BLOCKS, split_sites={"PX": ("P", None)})
+
+
+@pytest.fixture
+def anion_files(tmp_path: Path) -> list[str]:
+    pos, boxes, _, doc = _system(["CA", "PX"], PAIR_LI)
+    _write_h5md(tmp_path / "t.h5", pos, boxes, doc)
+    args = ["raman", str(tmp_path / "t.h5"), "--temperature-K", "298.15", "--max-lag-ps", "0.5",
+            "--n-blocks", str(N_BLOCKS)]  # fmt: skip
+    for name in ("CA", "PX"):
+        _write_model(tmp_path / f"{name}.npz", _model(name, SITE[name]))
+        args += ["--model", f"{name}={tmp_path / f'{name}.npz'}"]
+    return args
+
+
+def test_cli_anion_split(anion_files, tmp_path: Path, capsys):
+    rc = cli.main([*anion_files, "--r-cut-nm", "0.3", "--split-site", "PX:P",
+                   "--r-cut-nm", "PX=0.45", "--out-prefix", str(tmp_path / "run")])  # fmt: skip
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["membership"] == {"CA": ALL_BOUND, "PX": PX_SPLIT}
+    assert out["split_sites"] == {"PX": "PX:P"}
+    assert out["r_cut_nm"] == 0.3
+    assert out["r_cut_nm_per_species"] == {"CA": 0.3, "PX": 0.45}
+    assert "PX:bound" in out["series"] and "PX:free" in out["series"]
+    text = (tmp_path / "run-raman.tsv").read_text(encoding="utf-8")
+    assert "PX = 0.45 (given)" in text
+    # the anion alone, no carbonyl split
+    assert cli.main([*anion_files, "--split-site", "PX:P", "--r-cut-nm", "PX=0.45"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["membership"] == {"PX": PX_SPLIT}
+    assert out["carbonyl_species"] == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--split-site", "PX:P"], "needs --r-cut-nm PX=NM"),
+        (["--split-site", "PX:P", "--r-cut-nm", "0.3"], "needs --r-cut-nm PX=NM"),
+        (["--split-site", "PX:P", "--r-cut-nm", "PX=auto"], "G4"),
+        (["--split-site", "XX:P", "--r-cut-nm", "XX=0.45"], "not a modelled species"),
+        (["--split-site", "CA:O:1", "--r-cut-nm", "CA=0.3"], "carbonyl"),
+        (["--split-site", "PX", "--r-cut-nm", "PX=0.45"], "SPECIES:ELEMENT"),
+    ],
+)
+def test_cli_anion_split_refusals(anion_files, capsys, extra, message):
+    with pytest.raises(SystemExit):
+        cli.main([*anion_files, *extra])
+    assert message in capsys.readouterr().err

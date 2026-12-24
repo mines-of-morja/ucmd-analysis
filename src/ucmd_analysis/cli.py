@@ -14,7 +14,7 @@
     ucmd-analyze spectra TRAJ.h5 --temperature-K 298.15 [--vdos-group EC:O:1] [--out-prefix P]
     ucmd-analyze raman TRAJ.h5 --model EC=EC.npz --model PF6=PF6.npz --temperature-K 298.15
         [--max-lag-ps 5] [--n-blocks 5] [--r-cut-nm auto|<nm> | --r-cut-nm SPECIES=auto|<nm> ...]
-        [--chunk-frames N] [--out-prefix P]
+        [--split-site PF6:P --r-cut-nm PF6=<nm>] [--chunk-frames N] [--out-prefix P]
 
 Atom groups are MOLECULE:ELEMENT[:BONDS], e.g. EC:O:1 for the carbonyl oxygens of EC.
 """
@@ -71,6 +71,95 @@ def _r_cut(traj, a: np.ndarray, b: np.ndarray, value: str) -> float:
     return coordination(rr, g, 1.0)[1]
 
 
+def _raman_split(args, ap: argparse.ArgumentParser, models: dict[str, dict]) -> tuple:
+    """The bound/free split of `raman` from --r-cut-nm and --split-site (A10 §5): (carbonyl
+    species, extra sites, Li atoms, the single r_cut or None, r_cut per species, how each was
+    found). Nothing is filled in: a split species without a value is refused.
+
+    - One value for every carbonyl species (auto: first minimum of the pooled g(Li–O)), or
+      SPECIES=VALUE for each (open point 2: G2 took one first minimum per species); never both.
+    - --split-site SPECIES:ELEMENT[:BONDS] splits a non-carbonyl species by that site (open
+      point 3: G2 split PF₆⁻ by the Li–P contact), with an explicit SPECIES=NM: auto is
+      refused, because the highest peak of g(Li–P) is the solvent-separated one and the first
+      minimum after it is not the contact cutoff (UnitcellMD delegated-2026-12-08-gruber G4).
+    """
+    sites: dict[str, tuple[str, int | None]] = {}
+    for spec in args.split_site or []:
+        parts = spec.split(":")
+        if len(parts) not in (2, 3) or not all(parts):
+            ap.error(f"--split-site needs SPECIES:ELEMENT[:BONDS], got {spec!r}")
+        sites[parts[0]] = (parts[1], int(parts[2]) if len(parts) == 3 else None)
+    if not args.r_cut_nm:
+        if sites:
+            name = next(iter(sites))
+            ap.error(f"--split-site {name} needs --r-cut-nm {name}=NM")
+        return [], {}, None, None, {}, {}
+    single = [v for v in args.r_cut_nm if "=" not in v]
+    per: dict[str, str] = {}
+    for item in (v for v in args.r_cut_nm if "=" in v):
+        name, _, value = item.partition("=")
+        if name in per:
+            ap.error(f"--r-cut-nm: species given twice: {name}")
+        per[name] = value
+    if len(single) > 1:
+        ap.error("--r-cut-nm: give one value for all carbonyl species, or SPECIES=VALUE")
+    head = read_h5md(args.trajectory, stop=200)
+    system = head.system
+    li = _group(system, f"{args.cation}:{args.cation}")
+    candidates = [
+        name
+        for name in models
+        if name in system.species and len(system.atoms_where(name, "O", bonded=1))
+    ]
+    cuts: dict[str, float] = {}
+    how: dict[str, str] = {}
+    for name in sites:
+        if name not in models or name not in system.species:
+            ap.error(f"--split-site {name}: not a modelled species of the system")
+        if name in candidates:
+            ap.error(f"--split-site {name}: a carbonyl species is split by its carbonyl O")
+        if name not in per:
+            ap.error(f"--split-site {name} needs --r-cut-nm {name}=NM")
+        if per[name] == "auto":
+            ap.error(
+                f"--r-cut-nm {name}=auto: give a number for a --split-site species; the highest "
+                "peak of g(Li–P) is the solvent-separated one, so the first minimum after it is "
+                "not the contact cutoff (delegated-2026-12-08-gruber G4)"
+            )
+        cuts[name], how[name] = float(per[name]), "given"
+    per_carbonyl = {n: v for n, v in per.items() if n not in sites}
+    if single and per_carbonyl:
+        ap.error("--r-cut-nm: one value for all carbonyl species or one SPECIES=VALUE per "
+                 "carbonyl species, not both")  # fmt: skip
+    if not (single or per_carbonyl):
+        return [], sites, li, None, cuts, how
+    if not candidates:
+        ap.error("--r-cut-nm needs a modelled species with a carbonyl O (one bond)")
+    r_cut = None
+    if single:
+        o_all = np.concatenate([system.atoms_where(n, "O", bonded=1) for n in candidates])
+        r_cut = _r_cut(head, li, o_all, single[0])
+        label = ("auto: first minimum of the pooled g(Li–O(carbonyl))" if single[0] == "auto"
+                 else "given")  # fmt: skip
+        carbonyl = {n: (r_cut, label) for n in candidates}
+    else:
+        missing = [n for n in candidates if n not in per_carbonyl]
+        if missing:
+            ap.error(f"--r-cut-nm: no value for the carbonyl species {', '.join(missing)}")
+        extra = sorted(set(per_carbonyl) - set(candidates))
+        if extra:
+            ap.error(f"--r-cut-nm: not a modelled carbonyl species: {', '.join(extra)}")
+        carbonyl = {}
+        for n in candidates:
+            value = per_carbonyl[n]
+            carbonyl[n] = (_r_cut(head, li, system.atoms_where(n, "O", bonded=1), value),
+                           f"auto: first minimum of g(Li–O(carbonyl)) of {n} alone"
+                           if value == "auto" else "given")  # fmt: skip
+    cuts = {n: v for n, (v, _) in carbonyl.items()} | cuts
+    how = {n: h for n, (_, h) in carbonyl.items()} | how
+    return list(carbonyl), sites, li, r_cut, cuts, how
+
+
 def _raman(args, ap: argparse.ArgumentParser) -> int:
     """`raman` (A10): α(t) from QM derivative models, chunk-wise, then one spectrum per series."""
     models: dict[str, dict] = {}
@@ -87,56 +176,15 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
             "path": path,
             "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
         }
-    carbonyl, li, r_cut, cuts, how = [], None, None, {}, {}
-    if args.r_cut_nm:
-        # One value for every carbonyl species (pooled g(r) for auto), or SPECIES=VALUE for each
-        # (A10 §5, open point 2: G2 took one first minimum per species). Never both.
-        single = [v for v in args.r_cut_nm if "=" not in v]
-        per: dict[str, str] = {}
-        for item in (v for v in args.r_cut_nm if "=" in v):
-            name, _, value = item.partition("=")
-            if name in per:
-                ap.error(f"--r-cut-nm: species given twice: {name}")
-            per[name] = value
-        if len(single) > 1:
-            ap.error("--r-cut-nm: give one value for all carbonyl species, or SPECIES=VALUE")
-        if single and per:
-            ap.error("--r-cut-nm: one value for all carbonyl species or one SPECIES=VALUE per "
-                     "carbonyl species, not both")  # fmt: skip
-        head = read_h5md(args.trajectory, stop=200)
-        system = head.system
-        li = _group(system, f"{args.cation}:{args.cation}")
-        carbonyl = [
-            name
-            for name in models
-            if name in system.species and len(system.atoms_where(name, "O", bonded=1))
-        ]
-        if not carbonyl:
-            ap.error("--r-cut-nm needs a modelled species with a carbonyl O (one bond)")
-        if single:
-            o_all = np.concatenate([system.atoms_where(n, "O", bonded=1) for n in carbonyl])
-            r_cut = _r_cut(head, li, o_all, single[0])
-            label = ("auto: first minimum of the pooled g(Li–O(carbonyl))"
-                     if single[0] == "auto" else "given")  # fmt: skip
-            cuts = dict.fromkeys(carbonyl, r_cut)
-            how = dict.fromkeys(carbonyl, label)
-        else:
-            missing = [n for n in carbonyl if n not in per]
-            if missing:
-                ap.error(f"--r-cut-nm: no value for the carbonyl species {', '.join(missing)}")
-            extra = sorted(set(per) - set(carbonyl))
-            if extra:
-                ap.error(f"--r-cut-nm: not a modelled carbonyl species: {', '.join(extra)}")
-            for n in carbonyl:
-                cuts[n] = _r_cut(head, li, system.atoms_where(n, "O", bonded=1), per[n])
-                how[n] = (f"auto: first minimum of g(Li–O(carbonyl)) of {n} alone"
-                          if per[n] == "auto" else "given")  # fmt: skip
+    carbonyl, sites, li, r_cut, cuts, how = _raman_split(args, ap, models)
     # Membership is fixed per block, so α(t) is assembled with the spectrum's own blocks: the
     # series hold n_blocks · (frames // n_blocks) frames and raman_spectrum cuts the same blocks.
-    given = r_cut if r_cut is not None else (cuts or None)  # today's single value stays a float
+    # today's single value stays a float; per-species values and split sites go as a dict
+    given = r_cut if r_cut is not None and not sites else (cuts or None)
     alpha = system_alpha_from_h5md(args.trajectory, models, n_blocks=args.n_blocks,
                                    chunk_frames=args.chunk_frames, li_group=li,
-                                   carbonyl_groups=carbonyl, r_cut_nm=given)  # fmt: skip
+                                   carbonyl_groups=carbonyl, r_cut_nm=given,
+                                   split_sites=sites or None)  # fmt: skip
     meta = alpha["meta"]
     dt_ps, frames = meta["dt_ps"], meta["frames"]
     results = {
@@ -153,14 +201,15 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
         "classical spectra are the headline; harmonic = classical × βħω/(1−e^{−βħω}); "
         "no Stokes (ω_L−ω)⁴ factor; intensities in a₀⁶·ps",
     ]
+    rest = [n for n in cuts if r_cut is None or n in sites]
+    if rest:
+        notes.insert(0, "r_cut_nm per species: "
+                     + "; ".join(f"{n} = {cuts[n]} ({how[n]})" for n in rest))  # fmt: skip
     if r_cut is not None:
-        label = ("auto: first minimum of g(Li–O(carbonyl))" if args.r_cut_nm == ["auto"]
+        label = ("auto: first minimum of g(Li–O(carbonyl))" if "auto" in args.r_cut_nm
                  else "given")  # fmt: skip
         notes.insert(0, f"r_cut_nm = {r_cut} ({label}); carbonyl species: {', '.join(carbonyl)}")
-    elif cuts:
-        notes.insert(0, "r_cut_nm per species: "
-                     + "; ".join(f"{n} = {cuts[n]} ({how[n]})" for n in carbonyl))  # fmt: skip
-    else:
+    if not cuts:
         notes.insert(0, "no bound/free split (--r-cut-nm not given)")
     if args.out_prefix:
         title = f"Raman spectrum, {Path(args.trajectory).name}, {args.temperature_K} K"
@@ -189,6 +238,11 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
             "r_cut_nm_per_species": cuts or None,
             "r_cut_how": how or None,
             "carbonyl_species": carbonyl,
+            "split_sites": {
+                name: ":".join([name, el, *([] if b is None else [str(b)])])
+                for name, (el, b) in sites.items()
+            }
+            or None,
             "membership": meta["membership"],
             "skipped_species": meta["skipped_species"],
             "unused_models": meta["unused_models"],
@@ -330,6 +384,14 @@ def main(argv: list[str] | None = None) -> int:
         help="bound/free split of carbonyl species against Li, membership fixed per block: one "
         "value for all carbonyl species (auto: first minimum of the pooled g(Li–O)), or "
         "SPECIES=VALUE once per carbonyl species (auto: that species' own g(Li–O))",
+    )
+    ra.add_argument(
+        "--split-site",
+        action="append",
+        default=None,
+        metavar="SPECIES:ELEMENT[:BONDS]",
+        help="also split a non-carbonyl species by this contact site, e.g. PF6:P for contact "
+        "pairs with Li (G2's rule); needs --r-cut-nm SPECIES=NM, a number",
     )
     ra.add_argument("--cation", default="Li")
     ra.add_argument(
