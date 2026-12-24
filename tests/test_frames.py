@@ -16,9 +16,11 @@ from ucmd_analysis import cli
 from ucmd_analysis import constants as c
 from ucmd_analysis.frames import (
     ION_VOLUME_CONVENTIONS,
+    SolventVolume,
     frame_t_plus,
     sol_from_com,
     vol_from_sol,
+    volume_weights,
 )
 from ucmd_analysis.io import Trajectory, system_from_json
 from ucmd_analysis.molecules import barycentric
@@ -240,3 +242,241 @@ def test_cli_reports_the_frames(tmp_path, capsys) -> None:
     assert out["t_plus_VOL_A"]["err_nu_e"] > 0
     with pytest.raises(SystemExit):
         cli.main([*args, "--nu-e-err-cm3-per-mol", "3"])
+
+
+# --- VOLsp: the VOL frame with a partial molar volume for every solvent species -------------------
+#
+# Eq. 3 gives the solvent its volume share c₀ν₀ = 1 − c_e ν_e but splits it between EC and EMC by
+# mass (the SOL velocity). The volume average Σ_k c_k ν_k v_k (A1.5 §2.1, Kilchert 2023 Eqs. 5–6,
+# Lehnert 2025 SI Table S4) splits it by volume. The two agree when the solvents have equal partial
+# specific volumes ν_s/M_s; otherwise they differ by c₀ν₀ (φ_EC − w_EC)(t₊^EC − t₊^EMC) (review
+# RV-4), φ and w the volume and mass fractions of EC within the solvent.
+
+NU_SOLVENT = {"EC": 70.0, "EMC": 100.0}  # cm³/mol; test-only numbers, not a choice of ν
+NU_SOLVENT_ERR = 1.5  # cm³/mol; test only
+
+
+def _volumes(nu: dict[str, float], err: float | None = None) -> dict[str, SolventVolume]:
+    return {n: SolventVolume(v, err, "test value") for n, v in nu.items()}
+
+
+def _equal_specific(cm3_per_g: float) -> dict[str, float]:
+    """ν_s = v̄ M_s: equal partial specific volumes, so volume and mass fractions agree."""
+    return {n: cm3_per_g * MASS[n] for n in ("EC", "EMC")}
+
+
+def _c_e() -> float:
+    return N_IONS / c.AVOGADRO_PER_MOL / (BOX_NM**3 * c.NM3_IN_CM3)  # mol/cm³
+
+
+def _fractions(nu: dict[str, float]) -> tuple[float, float]:
+    """φ_EC and w_EC: volume and mass fraction of EC within the solvent."""
+    vol = {"EC": N_EC * nu["EC"], "EMC": N_EMC * nu["EMC"]}
+    mass = {"EC": N_EC * MASS["EC"], "EMC": N_EMC * MASS["EMC"]}
+    return vol["EC"] / sum(vol.values()), mass["EC"] / sum(mass.values())
+
+
+def _drift(v: dict[str, float], frames: int = 400) -> Trajectory:
+    """Every species moves at a constant velocity along x (nm/ps)."""
+    doc = _doc()
+    per_atom = np.repeat([v[k["molecule_type"]] for k in doc["components"]],
+                         [k["count"] for k in doc["components"]])  # fmt: skip
+    t = np.arange(frames) * DT_PS
+    x = np.zeros((frames, len(per_atom), 3))
+    x[:, :, 0] = t[:, None] * per_atom
+    return Trajectory(system_from_json(doc), np.arange(frames), t, x,
+                      np.tile(np.eye(3) * BOX_NM, (frames, 1, 1)), {})  # fmt: skip
+
+
+def test_volume_weights_close_and_split_the_solvent_by_volume() -> None:
+    counts = {"Li": N_IONS, "PF6": N_IONS, "EC": N_EC, "EMC": N_EMC}
+    c_e = _c_e()
+    phi_ec, w_ec = _fractions(NU_SOLVENT)
+    assert abs(phi_ec - w_ec) > 0.02  # unequal specific volumes
+    for conv in ION_VOLUME_CONVENTIONS.values():
+        nu_p = conv.nu_plus_cm3_per_mol
+        psi = volume_weights(counts, "Li", "PF6", c_e, NU_E, nu_p, NU_SOLVENT)
+        assert set(psi) == set(counts)
+        assert sum(psi.values()) == pytest.approx(1.0, abs=1e-15)
+        assert psi["Li"] == pytest.approx(c_e * nu_p, rel=1e-15)
+        assert psi["PF6"] == pytest.approx(c_e * (NU_E - nu_p), rel=1e-15)
+        assert psi["EC"] == pytest.approx((1 - c_e * NU_E) * phi_ec, rel=1e-14)
+        assert psi["EMC"] == pytest.approx((1 - c_e * NU_E) * (1 - phi_ec), rel=1e-14)
+        # equal specific volumes, any scale: the solvent splits by mass, as in Eq. 3
+        for scale in (0.7, 1.2):
+            psi = volume_weights(counts, "Li", "PF6", c_e, NU_E, nu_p, _equal_specific(scale))
+            assert psi["EC"] == pytest.approx((1 - c_e * NU_E) * w_ec, rel=1e-14)
+
+
+def test_volsp_has_the_exact_answer_for_prescribed_drifts() -> None:
+    """Unequal specific volumes, deterministic motion: t₊ of the frame with reference v is
+    (v₊ − v)/(v₊ − v₋), with v = Σ_k c_k ν_k v_k written out by hand; the difference from
+    Eq. 3 is RV-4's c₀ν₀ (φ_EC − w_EC)(t₊^EC − t₊^EMC)."""
+    v = {"Li": 2.0, "PF6": -1.0, "EC": 0.5, "EMC": 0.1}
+    out = transport(_drift(v), 300.0, "Li", "PF6", nu_e_cm3_per_mol=NU_E,
+                    solvent_volumes=_volumes(NU_SOLVENT))  # fmt: skip
+    c_e = _c_e()
+    phi_ec, w_ec = _fractions(NU_SOLVENT)
+
+    def hand(ref: float) -> float:
+        return (v["Li"] - ref) / (v["Li"] - v["PF6"])
+
+    v_solvent = phi_ec * v["EC"] + (1 - phi_ec) * v["EMC"]
+    for name, conv in ION_VOLUME_CONVENTIONS.items():
+        nu_p = conv.nu_plus_cm3_per_mol
+        v_vol = ((1 - c_e * NU_E) * v_solvent + c_e * nu_p * v["Li"]
+                 + c_e * (NU_E - nu_p) * v["PF6"])  # fmt: skip
+        got = out[f"t_plus_VOLsp_{name}"]["mean"]
+        assert got == pytest.approx(hand(v_vol), abs=1e-9)
+        rv4 = (1 - c_e * NU_E) * (phi_ec - w_ec) * (hand(v["EC"]) - hand(v["EMC"]))
+        assert got - out[f"t_plus_VOL_{name}"]["mean"] == pytest.approx(rv4, abs=1e-9)
+        assert abs(rv4) > 1e-3  # the split matters here
+
+
+def test_equal_specific_volumes_reproduce_eq3_block_by_block() -> None:
+    """ν_s/M_s equal for EC and EMC: VOLsp is today's t_plus_VOL (Eq. 3) to 1e-9, whatever the
+    absolute scale of the ν_s (only their ratio splits the solvent)."""
+    traj = _trajectory()
+    for scale in (0.75, 1.1):
+        out = transport(traj, 300.0, "Li", "PF6", nu_e_cm3_per_mol=NU_E, keep_blocks=True,
+                        solvent_volumes=_volumes(_equal_specific(scale)))  # fmt: skip
+        for name in ION_VOLUME_CONVENTIONS:
+            eq3 = out["_blocks"][f"t_plus_VOL_{name}"]
+            sp = out["_blocks"][f"t_plus_VOLsp_{name}"]
+            assert sp == pytest.approx(eq3, abs=1e-9)
+            assert eq3 != pytest.approx(out["_blocks"]["t_plus_SOL"], abs=1e-3)  # not trivial
+
+
+def test_volsp_from_displacements_by_hand_and_kappa_is_unchanged() -> None:
+    """Random walkers, unequal specific volumes. The reference displacement Σ_k c_k ν_k r̄_k is
+    summed by hand; t₊ + t₋ = 1; |X₊ − X₋|² (∝ κ) is that of COM; t₊ follows Eq. 1 of the note
+    with volume weights; transport() gives the same number."""
+    traj = _trajectory()
+    sp = traj.system.species
+    com = {n: barycentric(traj, sp[n]) for n in sp}
+    mean = {n: com[n].mean(axis=1) for n in com}
+    counts = {n: sp[n].count for n in sp}
+    lags = np.arange(FRAMES) * DT_PS
+    s_p, s_m = com["Li"].sum(axis=1), com["PF6"].sum(axis=1)
+    w = FitWindow()
+
+    def ref(r: np.ndarray):
+        return frame_t_plus(s_p - N_IONS * r, s_m - N_IONS * r, lags, w)
+
+    c_e = _c_e()
+    phi_ec, w_ec = _fractions(NU_SOLVENT)
+    kappa_com = ref(0 * mean["EC"]).total
+    t_ec, t_emc = ref(mean["EC"]).t_plus, ref(mean["EMC"]).t_plus
+    t_sol = ref(w_ec * mean["EC"] + (1 - w_ec) * mean["EMC"]).t_plus
+    out = transport(traj, 300.0, "Li", "PF6", n_blocks=1, nu_e_cm3_per_mol=NU_E,
+                    solvent_volumes=_volumes(NU_SOLVENT))  # fmt: skip
+    for name, conv in ION_VOLUME_CONVENTIONS.items():
+        nu_p = conv.nu_plus_cm3_per_mol
+        psi = volume_weights(counts, "Li", "PF6", c_e, NU_E, nu_p, NU_SOLVENT)
+        r = sum(psi[n] * mean[n] for n in psi)
+        by_hand = ((1 - c_e * NU_E) * (phi_ec * mean["EC"] + (1 - phi_ec) * mean["EMC"])
+                   + c_e * nu_p * mean["Li"] + c_e * (NU_E - nu_p) * mean["PF6"])  # fmt: skip
+        np.testing.assert_allclose(r, by_hand, rtol=0, atol=1e-12)
+        got = ref(r)
+        assert got.t_plus + got.t_minus == pytest.approx(1.0, abs=1e-12)
+        assert got.total == pytest.approx(kappa_com, rel=1e-9)
+        eq1 = (1 - c_e * NU_E) * (phi_ec * t_ec + (1 - phi_ec) * t_emc) + c_e * (NU_E - nu_p)
+        assert got.t_plus == pytest.approx(eq1, abs=1e-9)
+        eq3 = vol_from_sol(t_sol, c_e, NU_E, nu_p)
+        rv4 = (1 - c_e * NU_E) * (phi_ec - w_ec) * (t_ec - t_emc)
+        assert got.t_plus - eq3 == pytest.approx(rv4, abs=1e-9)
+        assert abs(rv4) > 1e-3
+        assert out[f"t_plus_VOLsp_{name}"]["mean"] == pytest.approx(got.t_plus, abs=1e-9)
+
+
+def test_solvent_volumes_add_two_keys_and_change_nothing_else() -> None:
+    traj = _trajectory()
+    kw = {"nu_e_cm3_per_mol": NU_E, "nu_e_err_cm3_per_mol": NU_E_ERR, "keep_blocks": True}
+    base = transport(traj, 300.0, "Li", "PF6", **kw)
+    more = transport(traj, 300.0, "Li", "PF6", solvent_volumes=_volumes(NU_SOLVENT), **kw)
+    assert set(more) - set(base) == {"t_plus_VOLsp_A", "t_plus_VOLsp_B"}
+    for k, v in base.items():
+        if k not in ("_meta", "_blocks"):
+            assert more[k] == v, k
+    assert set(more["_blocks"]) - set(base["_blocks"]) == {"t_plus_VOLsp_A", "t_plus_VOLsp_B"}
+    for k, v in base["_blocks"].items():
+        assert more["_blocks"][k] == v, k
+    for k, v in base["_meta"].items():
+        if k != "frames":
+            assert more["_meta"][k] == v, k
+    for k, v in base["_meta"]["frames"].items():
+        assert more["_meta"]["frames"][k] == v, k
+    keys = {k for k in more if k.startswith("t_plus")}
+    assert keys == {"t_plus_COM", "t_plus_SOL", "t_plus_VOL_A", "t_plus_VOL_B",
+                    "t_plus_VOLsp_A", "t_plus_VOLsp_B"}  # fmt: skip
+
+
+def test_volsp_reports_its_error_parts() -> None:
+    """Parts as for t_plus_VOL, with the volume-weighted solvent in place of SOL, plus one part per
+    solvent ν, checked against central differences of the whole calculation."""
+    v = {"Li": 2.0, "PF6": -1.0, "EC": 0.5, "EMC": 0.1}
+    traj = _drift(v)
+    kw = {"nu_e_cm3_per_mol": NU_E, "nu_e_err_cm3_per_mol": NU_E_ERR}
+    out = transport(traj, 300.0, "Li", "PF6", **kw,
+                    solvent_volumes=_volumes(NU_SOLVENT, NU_SOLVENT_ERR))  # fmt: skip
+    c_e = _c_e()
+    phi_ec, _ = _fractions(NU_SOLVENT)
+    t_phi = (v["Li"] - phi_ec * v["EC"] - (1 - phi_ec) * v["EMC"]) / (v["Li"] - v["PF6"])
+    a, b = out["t_plus_VOLsp_A"], out["t_plus_VOLsp_B"]
+    assert a["sem"] == pytest.approx(0.0, abs=1e-9)  # every block is the same here
+    assert a["err_nu_plus"] == pytest.approx(c_e * 2.0, rel=1e-9)
+    assert b["err_nu_plus"] is None
+    for value in (a, b):
+        assert value["err_nu_e"] == pytest.approx(c_e * abs(1 - t_phi) * NU_E_ERR, rel=1e-9)
+    h = 1e-3
+    for s in NU_SOLVENT:
+        tt = [transport(traj, 300.0, "Li", "PF6", nu_e_cm3_per_mol=NU_E,
+                        solvent_volumes=_volumes({**NU_SOLVENT, s: NU_SOLVENT[s] + d})
+                        )["t_plus_VOLsp_A"]["mean"] for d in (h, -h)]  # fmt: skip
+        derivative = (tt[0] - tt[1]) / (2 * h)
+        assert abs(derivative) > 1e-5
+        for value in (a, b):
+            assert value["err_nu_solvent"][s] == pytest.approx(
+                abs(derivative) * NU_SOLVENT_ERR, rel=1e-6
+            )  # fmt: skip
+    bare = transport(traj, 300.0, "Li", "PF6", nu_e_cm3_per_mol=NU_E,
+                     solvent_volumes=_volumes(NU_SOLVENT))  # fmt: skip
+    assert bare["t_plus_VOLsp_A"]["err_nu_solvent"] == {"EC": None, "EMC": None}
+    assert bare["t_plus_VOLsp_A"]["err_nu_e"] is None
+
+
+def test_solvent_volumes_are_checked_and_recorded() -> None:
+    traj = _trajectory()
+    kw = {"nu_e_cm3_per_mol": NU_E}
+
+    def run(volumes, **more):
+        return transport(traj, 300.0, "Li", "PF6", solvent_volumes=volumes, **more)
+
+    with pytest.raises(ValueError, match="nu_e_cm3_per_mol"):
+        run(_volumes(NU_SOLVENT))  # the salt's ν_e is needed as well
+    with pytest.raises(ValueError, match="EMC"):
+        run(_volumes({"EC": 70.0}), **kw)  # every solvent needs its own ν: no default
+    with pytest.raises(ValueError, match="Li"):
+        run(_volumes({**NU_SOLVENT, "Li": 1.0}), **kw)  # an ion is not a solvent
+    with pytest.raises(ValueError, match="positive"):
+        run(_volumes({"EC": -70.0, "EMC": 100.0}), **kw)
+    with pytest.raises(ValueError, match="positive"):
+        run(_volumes(NU_SOLVENT, err=0.0), **kw)
+    with pytest.raises(ValueError, match="source"):
+        run({"EC": SolventVolume(70.0, None, " "), "EMC": SolventVolume(100.0, None, "x")}, **kw)
+    with pytest.raises(ValueError, match="SolventVolume"):
+        run({"EC": 70.0, "EMC": 100.0}, **kw)
+    with pytest.raises(ValueError, match="1:1"):
+        transport(_trajectory(n_anions=N_IONS - 2), 300.0, "Li", "PF6",
+                  solvent_volumes=_volumes(NU_SOLVENT), **kw)  # fmt: skip
+    meta = run(_volumes(NU_SOLVENT), **kw)["_meta"]["frames"]
+    assert meta["solvent_volumes"]["EC"] == {
+        "nu_cm3_per_mol": 70.0, "err_cm3_per_mol": None, "source": "test value"
+    }  # fmt: skip
+    phi_ec, w_ec = _fractions(NU_SOLVENT)
+    assert meta["volume_fraction_in_solvent"]["EC"] == pytest.approx(phi_ec, rel=1e-12)
+    assert meta["mass_fraction_in_solvent"]["EC"] == pytest.approx(w_ec, rel=1e-12)
+    # Σ_k c_k ν_k with the caller's ν: reported, not forced. The solvent keeps 1 − c_e ν_e.
+    c_e = _c_e()
+    closure = c_e * NU_E + c_e * (N_EC * NU_SOLVENT["EC"] + N_EMC * NU_SOLVENT["EMC"]) / N_IONS
+    assert meta["volume_closure"] == pytest.approx(closure, rel=1e-9)

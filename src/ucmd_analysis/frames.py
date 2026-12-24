@@ -15,10 +15,26 @@ t₊^SOL = (t₊^COM − ω₋)/ω₀ with the mass fractions ω, is an independ
 ν_e (the salt) is an input, in cm³/mol, whose source the caller records. How it splits into ν₊ and
 ν₋ is a convention; both conventions of ADR 0013 are always reported, A as the central value and B
 as its band.
+
+VOLsp (only on request, with a partial molar volume ν_s for every solvent species): Eq. 3 splits
+the solvent's share c₀ν₀ between EC and EMC by mass, i.e. by the SOL velocity. The volume average
+of A1.5 §2.1, v_VOL = Σ_k c_k ν_k v_k over all species (weights c_k ν_k: Kilchert 2023 Eqs. 5–6,
+Lehnert 2025 SI Table S4), splits it by volume. With φ_s = N_s ν_s / Σ_j N_j ν_j the volume fraction
+of s within the solvent, the weights are
+
+  Ψ_s = (1 − c_e ν_e) φ_s,   Ψ₊ = c_e ν₊,   Ψ₋ = c_e (ν_e − ν₊),   Σ Ψ = 1,
+
+equal to c_k ν_k when the caller's volumes close (Σ_k c_k ν_k = 1, Euler's theorem for the box);
+otherwise the solvent keeps Eq. 3's share 1 − c_e ν_e and the misfit is reported. By Eq. 1 of the
+note, t₊^VOLsp = c₀ν₀ Σ_s φ_s t₊^(s) + c_e ν₋, so with two solvents it differs from Eq. 3 by
+c₀ν₀ (φ_EC − w_EC)(t₊^EC − t₊^EMC), w the mass fraction (review RV-4); the two agree for equal
+partial specific volumes ν_s/M_s. Which ν_s to use is the author's choice (A1.5 §2.2, note of
+2026-12-24); there are no defaults.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -106,3 +122,53 @@ def solvent_frame(system: System, cation: str, anion: str) -> SolventFrame | str
     masses = {n: float(sp[n].masses.sum()) * sp[n].count for n in sp}
     total = sum(masses.values())
     return SolventFrame(names, masses, masses[anion] / total, sum(masses[n] for n in names) / total)
+
+
+@dataclass(frozen=True)
+class SolventVolume:
+    """Partial molar volume of one solvent species in the electrolyte, given by the caller."""
+
+    nu_cm3_per_mol: float
+    err_cm3_per_mol: float | None  # as stated by the source; None if it states none
+    source: str
+
+
+def check_solvent_volumes(volumes: Mapping[str, SolventVolume], solvent: tuple[str, ...]) -> None:
+    """Every solvent species needs its own ν with a source, and nothing else may have one."""
+    for n, v in volumes.items():
+        if n not in solvent:
+            raise ValueError(f"{n} is not a solvent species (solvent: {', '.join(solvent)})")
+        if not isinstance(v, SolventVolume):
+            raise ValueError(f"the volume of {n} must be a SolventVolume (value, error, source)")
+        if not v.nu_cm3_per_mol > 0:
+            raise ValueError(f"the partial molar volume of {n} must be positive")
+        if v.err_cm3_per_mol is not None and not v.err_cm3_per_mol > 0:
+            raise ValueError(f"the error of the partial molar volume of {n} must be positive")
+        if not v.source.strip():
+            raise ValueError(f"the partial molar volume of {n} needs a source")
+    missing = [n for n in solvent if n not in volumes]
+    if missing:
+        raise ValueError(
+            f"no partial molar volume for {', '.join(missing)}: every solvent species needs one, "
+            "there is no default"
+        )
+
+
+def volume_fractions(counts: Mapping[str, int],
+                     nu_solvent_cm3_per_mol: Mapping[str, float]) -> dict[str, float]:  # fmt: skip
+    """φ_s = N_s ν_s / Σ_j N_j ν_j, the volume fraction of each species within the solvent."""
+    vol = {n: counts[n] * nu for n, nu in nu_solvent_cm3_per_mol.items()}
+    total = sum(vol.values())
+    return {n: x / total for n, x in vol.items()}
+
+
+def volume_weights(counts: Mapping[str, int], cation: str, anion: str, c_e_mol_per_cm3: float,
+                   nu_e_cm3_per_mol: float, nu_plus_cm3_per_mol: float,
+                   nu_solvent_cm3_per_mol: Mapping[str, float]) -> dict[str, float]:  # fmt: skip
+    """Weights Ψ_k of the VOLsp reference velocity Σ_k Ψ_k v_k (module docstring); Σ Ψ_k = 1."""
+    c_e, nu_e = c_e_mol_per_cm3, nu_e_cm3_per_mol
+    phi = volume_fractions(counts, nu_solvent_cm3_per_mol)
+    psi = {n: (1 - c_e * nu_e) * f for n, f in phi.items()}
+    psi[cation] = c_e * nu_plus_cm3_per_mol
+    psi[anion] = c_e * (nu_e - nu_plus_cm3_per_mol)
+    return psi
