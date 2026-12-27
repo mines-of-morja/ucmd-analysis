@@ -35,6 +35,7 @@ are no defaults.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -141,10 +142,12 @@ def check_solvent_volumes(volumes: Mapping[str, SolventVolume], solvent: tuple[s
             raise ValueError(f"{n} is not a solvent species (solvent: {', '.join(solvent)})")
         if not isinstance(v, SolventVolume):
             raise ValueError(f"the volume of {n} must be a SolventVolume (value, error, source)")
-        if not v.nu_cm3_per_mol > 0:
-            raise ValueError(f"the partial molar volume of {n} must be positive")
-        if v.err_cm3_per_mol is not None and not v.err_cm3_per_mol > 0:
-            raise ValueError(f"the error of the partial molar volume of {n} must be positive")
+        if not 0 < v.nu_cm3_per_mol < math.inf:
+            raise ValueError(f"the partial molar volume of {n} must be positive and finite")
+        if v.err_cm3_per_mol is not None and not 0 < v.err_cm3_per_mol < math.inf:
+            raise ValueError(
+                f"the error of the partial molar volume of {n} must be positive and finite"
+            )
         if not v.source.strip():
             raise ValueError(f"the partial molar volume of {n} needs a source")
     missing = [n for n in solvent if n not in volumes]

@@ -8,6 +8,7 @@ conversion is reproduced as well: Lehnert 2025's COM fit against their SOL fit.
 from __future__ import annotations
 
 import json
+import math
 
 import numpy as np
 import pytest
@@ -520,6 +521,11 @@ def test_solvent_volumes_are_checked_and_recorded() -> None:
         run(_volumes({"EC": -70.0, "EMC": 100.0}), **kw)
     with pytest.raises(ValueError, match="positive"):
         run(_volumes(NU_SOLVENT, err=0.0), **kw)
+    for bad in (math.inf, math.nan):  # would give NaN or an infinite error part, not an exception
+        with pytest.raises(ValueError, match="finite"):
+            run(_volumes({"EC": bad, "EMC": 100.0}), **kw)
+        with pytest.raises(ValueError, match="finite"):
+            run(_volumes(NU_SOLVENT, err=bad), **kw)
     with pytest.raises(ValueError, match="source"):
         run({"EC": SolventVolume(70.0, None, " "), "EMC": SolventVolume(100.0, None, "x")}, **kw)
     with pytest.raises(ValueError, match="SolventVolume"):
