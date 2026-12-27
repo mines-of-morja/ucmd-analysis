@@ -171,6 +171,26 @@ def test_a8_3_green_kubo_and_einstein_agree_for_all_species(case) -> None:
         assert f"inv_D_SM_{a}_{b}_s_per_m2" in out["green_kubo"]
 
 
+def test_the_einstein_form_uses_exactly_the_lags_of_the_green_kubo_window(case) -> None:
+    """Both callers of the Green–Kubo form fit over `plateau_ps` inclusive, also when the frame
+    times carry rounding as an engine stores them (ucmd-analysis#2). A window given as the exact
+    lag indices, 50 … 80 of a block of 1200 frames, is the known answer."""
+    _, _, long = case
+    n, nb = 6000, 5
+    traj = Trajectory(long.system, long.steps[:n], np.arange(n) * DT_PS * (1 + 1.2e-12),
+                      long.positions_nm[:n], long.boxes_nm[:n], {},
+                      velocities_nm_per_ps=long.velocities_nm_per_ps[:n])  # fmt: skip
+    size = n // nb
+    lags = np.arange(size) * DT_PS
+    inside = np.flatnonzero((lags >= PLATEAU[0] - 1e-9) & (lags <= PLATEAU[1] + 1e-9))
+    assert (inside[0], inside[-1]) == (50, 80)
+    exact = FitWindow(50.5 / size, 81.5 / size)
+    want = stefan_maxwell(traj, T_K, n_blocks=nb, window=exact)
+    out = stefan_maxwell_green_kubo(traj, T_K, plateau_ps=PLATEAU, max_lag_ps=MAX_LAG, n_blocks=nb)
+    got = out["einstein_same_window"]["L_Li_Li"]["mean"]
+    assert got == pytest.approx(want["L_Li_Li"]["mean"], rel=1e-9)
+
+
 def test_green_kubo_refuses_what_it_cannot_do(case) -> None:
     _, _, traj = case
     bare = Trajectory(traj.system, traj.steps, traj.times_ps, traj.positions_nm, traj.boxes_nm, {})
