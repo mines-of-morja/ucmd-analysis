@@ -7,6 +7,8 @@ isotropic fluid each has the same correlation integral.
 - **Input:** the thermo table written with `[output.thermo] pressure_tensor = true` (bar).
 - **Sampling:** the table must resolve the fastest oscillation of the tensor. With flexible bonds
   that is about 10 fs, so every 1–2 steps of 1 fs.
+  The rows must be evenly spaced and finite: the correlation function counts rows, not times.
+  A table with a gap or a changed interval is refused with its first uneven row.
 - **Integration:** the integral is evaluated up to `max_lag_ps`. The running integral η(t)
   should have a plateau there; it is returned (subsampled) so that this can be checked.
 - **Errors:** η as mean ± sem over blocks, each with its own correlation function.
@@ -24,8 +26,33 @@ from .uncertainty import blocks, mean_sem
 COMPONENTS = ("xx", "yy", "zz", "xy", "xz", "yz")
 
 
+# The thermo table gives times to 1e-6 ps, so the difference of two is off by up to 1e-6 ps.
+TIME_ROUNDING_PS = 2e-6
+
+
+def _check_spacing(path: Path | str, t: np.ndarray) -> None:
+    """Refuse times (ps) that are not evenly spaced, and name the first gap that differs."""
+    if len(t) < 2:
+        raise ValueError(f"{path}: {len(t)} row(s) are no time series")
+    gaps = np.diff(t)
+    uneven = np.flatnonzero(~(np.abs(gaps - gaps[0]) <= TIME_ROUNDING_PS))
+    if not gaps[0] > 0 or len(uneven):
+        k = int(uneven[0]) if len(uneven) else 0
+        raise ValueError(
+            f"{path}: the rows are not evenly spaced: every {gaps[0]:g} ps at the start, but "
+            f"{gaps[k]:g} ps from t = {t[k]:.6f} to {t[k + 1]:.6f} ps. Green-Kubo needs one "
+            "interval: skip the rows before the change, or repeat the run"
+        )
+
+
+def interval_ps(t: np.ndarray) -> float:
+    """Sampling interval in ps of the evenly spaced times of `read_tensor`."""
+    return float((t[-1] - t[0]) / (len(t) - 1))
+
+
 def read_tensor(path: Path | str, skip_ps: float = 0.0) -> tuple[np.ndarray, dict, float]:
-    """(time_ps, {component: bar}, mean volume nm³) from a thermo table."""
+    """(time_ps, {component: bar}, mean volume nm³) from a thermo table with evenly spaced, finite
+    rows after `skip_ps`."""
     with Path(path).open() as fh:
         names = fh.readline().lstrip("# ").strip().split("\t")
     missing = [k for k in COMPONENTS if f"pressure_{k}_bar" not in names]
@@ -38,6 +65,12 @@ def read_tensor(path: Path | str, skip_ps: float = 0.0) -> tuple[np.ndarray, dic
     t = rows[:, names.index("time_ps")]
     w = t >= skip_ps
     p = {k: rows[w, names.index(f"pressure_{k}_bar")] for k in COMPONENTS}
+    _check_spacing(path, t[w])
+    bad = np.flatnonzero(~np.isfinite([*p.values(), rows[w, names.index("volume_nm3")]]).all(0))
+    if len(bad):
+        raise ValueError(
+            f"{path}: the pressure tensor or the volume is not finite at t = {t[w][bad[0]]:.6f} ps"
+        )
     return t[w], p, float(np.mean(rows[w, names.index("volume_nm3")]))
 
 

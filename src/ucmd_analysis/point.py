@@ -12,8 +12,6 @@ not here.
 
 from __future__ import annotations
 
-import numpy as np
-
 from . import constants as c
 from .association import clusters_with_blocks, contacts
 from .cli import _group, _r_cut, _skip
@@ -24,7 +22,7 @@ from .thermodynamic_factor import thermodynamic_factor
 from .transport import FitWindow, transport
 from .uncertainty import blocks as block_slices
 from .uncertainty import mean_sem
-from .viscosity import green_kubo, read_tensor, shear_components
+from .viscosity import green_kubo, interval_ps, read_tensor, shear_components
 
 
 def _step(out: dict, name: str, fn) -> dict | None:
@@ -75,8 +73,7 @@ def analyze_point(
 
         def viscosity() -> dict:
             t, p, volume = read_tensor(thermo, thermo_skip_ps)
-            dt = float(np.median(np.diff(t)))
-            res = green_kubo(shear_components(p), dt, volume, temperature_K,
+            res = green_kubo(shear_components(p), interval_ps(t), volume, temperature_K,
                              n_blocks=n_blocks, max_lag_ps=max_lag_ps)  # fmt: skip
             eta = res["viscosity_Pa_s"]
             res["viscosity_mPa_s"] = {"mean": eta["mean"] * 1e3, "sem": eta["sem"] * 1e3}
