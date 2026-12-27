@@ -16,7 +16,10 @@
   whose source the caller records; the collective L_ij are not corrected.
 - Reference frames (frames.py; ADR 0013): every t₊ names its frame in its key. `t_plus_COM` always;
   `t_plus_SOL` for a 1:1 salt in neutral solvent; `t_plus_VOL_A` and `t_plus_VOL_B` (the two
-  ion-volume conventions) when the partial molar volume ν_e of the salt is given.
+  ion-volume conventions) when the partial molar volume ν_e of the salt is given. Only if the
+  caller also gives a partial molar volume for every solvent species, `t_plus_VOLsp_A` and
+  `t_plus_VOLsp_B`: the volume average with the solvent split by volume instead of by mass
+  (frames.py); nothing else changes.
 - Charges: z are the formal charges (±1) unless `charges="scaled"`, then the force field's
   (scaled by ζ). Which one a reference used must be checked (validation plan, pitfall).
 
@@ -26,6 +29,8 @@ reported as mean ± standard error.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from . import constants as c
@@ -33,10 +38,14 @@ from .fit import FitWindow, slope
 from .frames import (
     ION_VOLUME_CONVENTIONS,
     SolventFrame,
+    SolventVolume,
+    check_solvent_volumes,
     frame_t_plus,
     sol_from_com,
     solvent_frame,
     vol_from_sol,
+    volume_fractions,
+    volume_weights,
 )
 from .io import Trajectory
 from .molecules import barycentric
@@ -113,6 +122,7 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
               n_blocks: int = 5, window: FitWindow | None = None,
               charges: str = "formal", viscosity_Pa_s: float | None = None,
               nu_e_cm3_per_mol: float | None = None, nu_e_err_cm3_per_mol: float | None = None,
+              solvent_volumes: Mapping[str, SolventVolume] | None = None,
               keep_blocks: bool = False) -> dict:  # fmt: skip
     """D of every species, L_ij, κ, t₊ (COM, SOL and, with ν_e, VOL frame), κ_NE and the ionicity,
     with block errors.
@@ -121,7 +131,10 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
     the source. A t₊ in the VOL frame carries its error parts separately: `sem` (blocks),
     `err_nu_plus` (stated for the convention, else null) and `err_nu_e` (null without an error of
     ν_e). The parts are partial derivatives times the input error; they are not added up.
-    `keep_blocks` adds the per-block values under `_blocks`."""
+    `solvent_volumes` (one `SolventVolume` per solvent species, with ν_e; no defaults) adds
+    `t_plus_VOLsp_A` and `_B` with the same parts and `err_nu_solvent` per solvent; the inputs, the
+    volume and mass fractions within the solvent and Σ_k c_k ν_k (`volume_closure`) go into
+    `_meta.frames`. `keep_blocks` adds the per-block values under `_blocks`."""
     window = window or FitWindow()
     dt = _frame_interval(traj)
     _check_viscosity(traj, viscosity_Pa_s)
@@ -132,6 +145,8 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
             raise ValueError("an error of ν_e needs nu_e_cm3_per_mol")
         if not nu_e_err_cm3_per_mol > 0:
             raise ValueError("the error of nu_e must be positive")
+    if solvent_volumes is not None and nu_e_cm3_per_mol is None:
+        raise ValueError("solvent_volumes need the salt's nu_e_cm3_per_mol as well")
     sys = traj.system
     names = list(sys.species)
     ions = (cation, anion)
@@ -149,6 +164,11 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
     solvent = solvent_frame(sys, cation, anion)
     if nu_e_cm3_per_mol is not None and not isinstance(solvent, SolventFrame):
         raise ValueError(f"no VOL frame: {solvent}")
+    counts = {n: sys.species[n].count for n in names}
+    if solvent_volumes is not None:
+        assert isinstance(solvent, SolventFrame)  # checked above: solvent_volumes need ν_e
+        check_solvent_volumes(solvent_volumes, solvent.names)
+        nu_s = {n: v.nu_cm3_per_mol for n, v in solvent_volumes.items()}
     com = {n: barycentric(traj, sys.species[n]) for n in names}
     kt = c.BOLTZMANN_J_PER_K * temperature_K
     results: dict[str, list[float]] = {}
@@ -216,6 +236,12 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
                     add(f"t_plus_VOL_{name}",
                         vol_from_sol(sol, c_e, nu_e_cm3_per_mol,
                                      conv.nu_plus_cm3_per_mol))  # fmt: skip
+                if solvent_volumes is not None:
+                    disp = {n: com[n][block].mean(axis=1) for n in names}  # r̄_k, (frames, 3)
+                    vol = _volsp_block(sums, disp, counts, ions, c_e, nu_e_cm3_per_mol, nu_s,
+                                       lags, window)  # fmt: skip
+                    for key, value in vol.items():
+                        add(key, value)
         # D1: κ = κ_self,+ + κ_self,− + κ_d,++ + κ_d,−− + κ_d,+− (S/m)
         add("kappa_self_cation_S_per_m", e2 * zp * zp * lself[cation])
         add("kappa_self_anion_S_per_m", e2 * zm * zm * lself[anion])
@@ -235,15 +261,43 @@ def transport(traj: Trajectory, temperature_K: float, cation: str, anion: str, *
         "z": z,
     }
     out["_meta"]["frames"] = _frames_meta(
-        out, results, solvent, nu_e_cm3_per_mol, nu_e_err_cm3_per_mol
+        out, results, solvent, nu_e_cm3_per_mol, nu_e_err_cm3_per_mol, solvent_volumes, counts
     )
     if keep_blocks:
         out["_blocks"] = {k: v for k, v in results.items() if not k.startswith("_")}
     return out
 
 
+def _volsp_block(sums: dict[str, np.ndarray], disp: dict[str, np.ndarray],
+                 counts: dict[str, int], ions: tuple[str, str], c_e: float, nu_e: float,
+                 nu_s: dict[str, float], lags: np.ndarray,
+                 window: FitWindow) -> dict[str, float]:  # fmt: skip
+    """One block of VOLsp (frames.py), from the collective displacements directly: the reference
+    displacement is Σ_k Ψ_k r̄_k, r̄_k the mean displacement of species k. Also, for the error
+    parts only (underscore keys, not reported): t₊ relative to the volume-weighted solvent and to
+    each solvent alone, and Σ_k c_k ν_k with the caller's volumes."""
+    cation, anion = ions
+
+    def t_plus(r: np.ndarray) -> float:
+        return frame_t_plus(sums[cation] - counts[cation] * r, sums[anion] - counts[anion] * r,
+                            lags, window).t_plus  # fmt: skip
+
+    out = {}
+    for name, conv in ION_VOLUME_CONVENTIONS.items():
+        psi = volume_weights(counts, cation, anion, c_e, nu_e, conv.nu_plus_cm3_per_mol, nu_s)
+        out[f"t_plus_VOLsp_{name}"] = t_plus(sum(psi[n] * disp[n] for n in psi))
+    phi = volume_fractions(counts, nu_s)
+    out["_t_plus_phi"] = t_plus(sum(phi[n] * disp[n] for n in phi))
+    for n in phi:
+        out[f"_t_plus_ref_{n}"] = t_plus(disp[n])
+    out["_volume_closure"] = c_e * (nu_e + sum(counts[n] * nu_s[n] for n in nu_s) / counts[cation])
+    return out
+
+
 def _frames_meta(out: dict, results: dict, solvent: SolventFrame | str,
-                 nu_e: float | None, nu_e_err: float | None) -> dict:  # fmt: skip
+                 nu_e: float | None, nu_e_err: float | None,
+                 solvent_volumes: Mapping[str, SolventVolume] | None,
+                 counts: dict[str, int]) -> dict:  # fmt: skip
     """The inputs of the frames, and the error parts of every t₊^VOL (added to `out`)."""
     if not isinstance(solvent, SolventFrame):
         return {"not_reported": f"t_plus_SOL and t_plus_VOL: {solvent}"}
@@ -271,4 +325,43 @@ def _frames_meta(out: dict, results: dict, solvent: SolventFrame | str,
     }
     meta["nu_plus_source"] = {k: v.source for k, v in ION_VOLUME_CONVENTIONS.items()}
     meta["central_convention"] = "A"
+    if solvent_volumes is not None:
+        _volsp_meta(out, results, solvent, nu_e, nu_e_err, solvent_volumes, counts, meta)
     return meta
+
+
+def _volsp_meta(out: dict, results: dict, solvent: SolventFrame, nu_e: float,
+                nu_e_err: float | None, volumes: Mapping[str, SolventVolume],
+                counts: dict[str, int], meta: dict) -> None:  # fmt: skip
+    """Error parts of t₊^VOLsp, linear in the inputs (frames.py): t = c₀ν₀ t_φ + c_e ν₋ with
+    t_φ = Σ_s φ_s t_s, so ∂t/∂ν₊ = −c_e, ∂t/∂ν_e = c_e (1 − t_φ) and
+    ∂t/∂ν_s = c₀ν₀ N_s/(Σ_j N_j ν_j) (t_s − t_φ), t_s the t₊ relative to solvent s alone."""
+    c_e = float(np.mean(results["_c_e_mol_per_cm3"]))
+    nu_s = {n: v.nu_cm3_per_mol for n, v in volumes.items()}
+    n_vol = sum(counts[n] * nu_s[n] for n in nu_s)
+    t_phi = float(np.mean(results["_t_plus_phi"]))
+    d_nu_s = {
+        n: (1 - c_e * nu_e) * counts[n] / n_vol
+        * abs(float(np.mean(results[f"_t_plus_ref_{n}"])) - t_phi)
+        for n in nu_s
+    }  # fmt: skip
+    for name, conv in ION_VOLUME_CONVENTIONS.items():
+        value = out[f"t_plus_VOLsp_{name}"]
+        err = conv.err_cm3_per_mol
+        value["err_nu_plus"] = None if err is None else c_e * err
+        value["err_nu_e"] = None if nu_e_err is None else c_e * abs(1 - t_phi) * nu_e_err
+        value["err_nu_solvent"] = {
+            n: None if v.err_cm3_per_mol is None else d_nu_s[n] * v.err_cm3_per_mol
+            for n, v in volumes.items()
+        }  # fmt: skip
+    meta["solvent_volumes"] = {
+        n: {"nu_cm3_per_mol": v.nu_cm3_per_mol, "err_cm3_per_mol": v.err_cm3_per_mol,
+            "source": v.source}
+        for n, v in volumes.items()
+    }  # fmt: skip
+    meta["volume_fraction_in_solvent"] = volume_fractions(counts, nu_s)
+    m_solvent = sum(solvent.masses_amu[n] for n in solvent.names)
+    meta["mass_fraction_in_solvent"] = {
+        n: solvent.masses_amu[n] / m_solvent for n in solvent.names
+    }  # fmt: skip
+    meta["volume_closure"] = float(np.mean(results["_volume_closure"]))
