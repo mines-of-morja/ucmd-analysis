@@ -88,6 +88,8 @@ def _raman_split(args, ap: argparse.ArgumentParser, models: dict[str, dict]) -> 
         parts = spec.split(":")
         if len(parts) not in (2, 3) or not all(parts):
             ap.error(f"--split-site needs SPECIES:ELEMENT[:BONDS], got {spec!r}")
+        if parts[0] in sites:
+            ap.error(f"--split-site: species given twice: {parts[0]}")
         sites[parts[0]] = (parts[1], int(parts[2]) if len(parts) == 3 else None)
     if not args.r_cut_nm:
         if sites:

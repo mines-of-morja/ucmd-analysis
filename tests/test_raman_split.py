@@ -415,6 +415,7 @@ def test_cli_anion_split(anion_files, tmp_path: Path, capsys):
         (["--split-site", "XX:P", "--r-cut-nm", "XX=0.45"], "not a modelled species"),
         (["--split-site", "CA:O:1", "--r-cut-nm", "CA=0.3"], "carbonyl"),
         (["--split-site", "PX", "--r-cut-nm", "PX=0.45"], "SPECIES:ELEMENT"),
+        (["--split-site", "PX:P", "--split-site", "PX:F", "--r-cut-nm", "PX=0.45"], "twice: PX"),
     ],
 )
 def test_cli_anion_split_refusals(anion_files, capsys, extra, message):
