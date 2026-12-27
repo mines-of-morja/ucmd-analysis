@@ -27,7 +27,8 @@ Design: UnitcellMD docs/design/A10-raman.md §2 (model), §3 (model file), §5 (
 - **Cutoff:** `r_cut_nm` is one number for every carbonyl species (A10 §5 as built: the CLI's
   `auto` is the first minimum of the g(Li–O) pooled over them) or a dict with one number per
   split species (G2 took one first minimum per species; A10 §5, open point 2). A dict names
-  exactly the split species; nothing is filled in.
+  exactly the split species; nothing is filled in. With `split_sites` only the dict is
+  accepted, because one number would put the Li–O cutoff on another contact.
 - **Other contact sites (optional):** `split_sites` adds species split by another site, e.g.
   {"PF6": ("P", None)} for G2's PF₆⁻ rule (paired if its P is within the Li–P contact cutoff;
   A10 §5, open point 3). bound then means "in contact with a Li in every frame of the block"
@@ -366,6 +367,13 @@ def _assemble(block_chunks: Iterable[Iterable[Trajectory]], n_frames: int, model
               split_sites: dict[str, tuple[str, int | None]] | None) -> dict:  # fmt: skip
     """Shared by `system_alpha` and `system_alpha_from_h5md`: one iterable of chunks per block
     of `_block_slices(n_frames, n_blocks)`."""
+    both = sorted(set(carbonyl_groups or []) & set(split_sites or {}))
+    if both:
+        raise ValueError(f"species in carbonyl_groups and split_sites: {', '.join(both)} (a "
+                         "carbonyl species is split by its carbonyl O)")  # fmt: skip
+    if split_sites and r_cut_nm is not None and not isinstance(r_cut_nm, dict):
+        raise ValueError("split_sites needs r_cut_nm as a dict with one value per split species: "
+                         "one number would put the Li–O cutoff on another contact")  # fmt: skip
     sites = {name: CARBONYL_SITE for name in carbonyl_groups or []}
     sites.update({name: (str(el), b) for name, (el, b) in (split_sites or {}).items()})
     split = list(sites)
@@ -456,10 +464,12 @@ def system_alpha(
     "bound", "free" and "mixed" with one count per block. Species of the system without a model
     are skipped and listed, models without a matching species likewise. `li_group` and
     `r_cut_nm` are given together and only with carbonyl groups. `r_cut_nm` is one number for
-    all split species or a dict with one per species (module docstring, "Cutoff");
+    all carbonyl species or a dict with one per split species, and a dict whenever
+    `split_sites` is given (module docstring, "Cutoff");
     `meta["r_cut_nm_per_species"]` holds the value used for each. `split_sites` adds species
     split by another contact site, {species: (element, bonds or None)}, e.g. {"PF6": ("P",
     None)} (module docstring, "Other contact sites"); by default only carbonyl groups are split.
+    A species named both in `carbonyl_groups` and in `split_sites` is refused.
     """
     return _assemble(
         ([_frames_of(traj, s)] for s in _block_slices(len(traj), n_blocks)),

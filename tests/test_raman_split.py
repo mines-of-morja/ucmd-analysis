@@ -373,6 +373,16 @@ def test_anion_split_refusals():
                         split_sites={"PX": ("P", None)}, **kw)  # fmt: skip
     with pytest.raises(ValueError, match="needs li_group and r_cut_nm"):
         rm.system_alpha(traj, models, n_blocks=N_BLOCKS, split_sites={"PX": ("P", None)})
+    # one number would put the Li–O cutoff on the Li–P contact: refused, as in the CLI
+    with pytest.raises(ValueError, match="one value per split species"):
+        rm.system_alpha(traj, models, r_cut_nm=0.3, carbonyl_groups=["CA"],
+                        split_sites={"PX": ("P", None)}, **kw)  # fmt: skip
+    with pytest.raises(ValueError, match="one value per split species"):
+        rm.system_alpha(traj, models, r_cut_nm=0.45, split_sites={"PX": ("P", None)}, **kw)
+    # a carbonyl species named again as a split site would lose its carbonyl site silently
+    with pytest.raises(ValueError, match="carbonyl_groups and split_sites: CA"):
+        rm.system_alpha(traj, models, r_cut_nm={"CA": 0.3}, carbonyl_groups=["CA"],
+                        split_sites={"CA": ("C", None)}, **kw)  # fmt: skip
 
 
 @pytest.fixture
