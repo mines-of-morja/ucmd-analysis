@@ -147,6 +147,119 @@ def molecule_alpha(x_nm: np.ndarray, model: dict) -> np.ndarray:
     return np.einsum("...ia,...ab,...jb->...ij", rot, alpha, rot)
 
 
+def _rigid_basis(x: np.ndarray, masses: np.ndarray) -> np.ndarray:
+    """Orthonormal mass-weighted translations and rotations about the centre of mass, (3N, r)
+    with r = 6, or 5 for a linear molecule (rank from the singular values)."""
+    sq = np.sqrt(masses)
+    r = x - masses @ x / masses.sum()
+    vecs = []
+    for a in range(3):
+        e = np.zeros(3)
+        e[a] = 1.0
+        vecs.append((sq[:, None] * e).ravel())
+        vecs.append((sq[:, None] * np.cross(e, r)).ravel())
+    u, s, _ = np.linalg.svd(np.array(vecs).T, full_matrices=True)
+    rank = int(np.sum(s > 1e-8 * s[0]))
+    return u[:, :rank], u[:, rank:]
+
+
+def normal_modes(x_nm: np.ndarray, masses_amu: np.ndarray, hessian_kj_mol_nm2: np.ndarray) -> dict:
+    """Harmonic normal modes of one molecule at a minimum (A10 §8, A10.2's reference).
+
+    The Cartesian Hessian (3N, 3N) in kJ mol⁻¹ nm⁻² is mass-weighted, the translations and
+    the rotations about the centre of mass are projected out, and the rest is diagonalised
+    (the standard vibrational analysis: E. B. Wilson, J. C. Decius, P. C. Cross, *Molecular
+    Vibrations*, McGraw-Hill 1955, ch. 2 [ch. to be checked]). Returns, in ascending order:
+    `omega2_per_ps2` (ω², ps⁻²; kJ mol⁻¹ nm⁻² amu⁻¹ = ps⁻²), `wavenumber_cm` (ν̃ = ω/(2πc))
+    and `modes` (n_vib, N, 3): the Cartesian displacement per unit mass-weighted normal
+    coordinate Q (nm per amu^½ nm), so x = x₀ + Σ_k ℓ_k Q_k and Σ_i m_i ℓ_ik·ℓ_il = δ_kl.
+    A vibrational eigenvalue ≤ 0 means the geometry is not a minimum: refused, never clipped.
+    """
+    x = np.asarray(x_nm, dtype=float)
+    m = np.asarray(masses_amu, dtype=float)
+    h = np.asarray(hessian_kj_mol_nm2, dtype=float)
+    n = len(x)
+    if x.shape != (n, 3) or n < 2:
+        raise ValueError(f"x_nm must be (N ≥ 2, 3), got {x.shape}")
+    if m.shape != (n,) or not np.all(m > 0):
+        raise ValueError(f"masses must be (N,) = ({n},) and positive, got {m.shape}")
+    if h.shape != (3 * n, 3 * n):
+        raise ValueError(f"hessian must have shape (3N, 3N) = ({3 * n}, {3 * n}), got {h.shape}")
+    if not (np.all(np.isfinite(h)) and np.all(np.isfinite(x))):
+        raise ValueError("hessian and geometry must be finite")
+    scale = np.abs(h).max()
+    if np.abs(h - h.T).max() > 1e-8 * scale:
+        raise ValueError("hessian is not symmetric")
+    sq = np.repeat(np.sqrt(m), 3)
+    hmw = 0.5 * (h + h.T) / np.outer(sq, sq)
+    _, vib = _rigid_basis(x, m)
+    lam, c_vib = np.linalg.eigh(vib.T @ hmw @ vib)
+    if lam[0] <= 0:
+        raise ValueError(
+            f"not a minimum: vibrational eigenvalue {lam[0]:.6g} ps⁻² ≤ 0 "
+            f"({np.sum(lam <= 0)} of {len(lam)})"
+        )
+    e = (vib @ c_vib).T  # (n_vib, 3N), mass-weighted, orthonormal
+    return {
+        "omega2_per_ps2": lam,
+        "wavenumber_cm": np.sqrt(lam) / (2.0 * np.pi * c.SPEED_OF_LIGHT_CM_PER_PS),
+        "modes": (e / sq).reshape(len(lam), n, 3),
+    }
+
+
+def mode_raman(model: dict, x_nm: np.ndarray, masses_amu: np.ndarray,
+               hessian_kj_mol_nm2: np.ndarray, *, temperature_K: float | None = None,
+               step: float = 1e-4) -> dict:  # fmt: skip
+    """Raman tensors of a model file along the normal modes at x_nm (A10 §8 A10.2, §4 item 5).
+
+    ∂α/∂Q_k is the central difference of `molecule_alpha` (this pipeline's α, Kabsch frame
+    included) along ℓ_k of `normal_modes`, step `step` in amu^½ nm; at the model's reference
+    geometry it equals the chain rule Σ_i (∂α/∂x_i) ℓ_ik. Per mode, with ᾱ′ = Tr(∂α/∂Q)/3 and
+    γ′² = (3/2) Tr β′² (β′ the traceless part): the activity S = 45 ᾱ′² + 7 γ′² and the
+    depolarization ratio ρ = 3γ′²/(45ᾱ′² + 4γ′²) (D. A. Long, *The Raman Effect*, Wiley 2002,
+    ch. 5 [eq. no. to be checked]; A10 §8). S is also given in Å⁴ amu⁻¹, the unit of the
+    activities printed by quantum-chemistry codes [Psi4 1.9.1 output to be checked], for §4
+    item 5.
+
+    With `temperature_K`, the classical band areas that `raman.band` should find on an α(t)
+    series in a₀³ of one molecule with mode k in equilibrium, ⟨Q_k²⟩ = k_B T/ω_k² [mine]:
+    isotropic ᾱ′² k_B T/ω², VH γ′² k_B T/(15 ω²) (the trace form Tr δβδβ/10 of `raman`, with
+    Tr β′² = 2γ′²/3), VV = iso + (4/3) VH; all in a₀⁶.
+    """
+    x = np.asarray(x_nm, dtype=float)
+    n = len(model["elements"])
+    if x.shape != (n, 3):
+        raise ValueError(f"{model['molecule_type']}: x_nm must be ({n}, 3) for its {n} atoms, "
+                         f"got {x.shape}")  # fmt: skip
+    nm = normal_modes(x, masses_amu, hessian_kj_mol_nm2)
+    ell = nm["modes"]
+    plus = molecule_alpha(x[None] + step * ell, model)
+    minus = molecule_alpha(x[None] - step * ell, model)
+    d = (plus - minus) / (2.0 * step)  # a₀³ per amu^½ nm
+    d = 0.5 * (d + np.swapaxes(d, -1, -2))
+    iso = np.trace(d, axis1=1, axis2=2) / 3.0
+    aniso = d - iso[:, None, None] * np.eye(3)
+    gamma2 = 1.5 * np.einsum("kij,kij->k", aniso, aniso)
+    to_a2 = (c.BOHR_IN_NM * 10.0) ** 3 / 10.0  # a₀³ nm⁻¹ → Å³ Å⁻¹ = Å²
+    out = {
+        "molecule_type": model["molecule_type"],
+        "wavenumber_cm": nm["wavenumber_cm"],
+        "omega2_per_ps2": nm["omega2_per_ps2"],
+        "dalpha_dq_au": d,
+        "iso_prime_au": iso,
+        "gamma2_prime_au": gamma2,
+        "activity_A4_per_amu": (45.0 * iso**2 + 7.0 * gamma2) * to_a2**2,
+        "depolarization_ratio": 3.0 * gamma2 / (45.0 * iso**2 + 4.0 * gamma2),
+        "temperature_K": temperature_K,
+    }
+    if temperature_K is not None:
+        q2 = c.BOLTZMANN_KJMOL_PER_K * float(temperature_K) / nm["omega2_per_ps2"]  # amu nm²
+        out["area_iso_au"] = iso**2 * q2
+        out["area_vh_au"] = gamma2 * q2 / 15.0
+        out["area_vv_au"] = out["area_iso_au"] + 4.0 / 3.0 * out["area_vh_au"]
+    return out
+
+
 CARBONYL_SITE = ("O", 1)  # element, bonds: the carbonyl O (an O with exactly one bond)
 
 
