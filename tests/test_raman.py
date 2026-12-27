@@ -143,8 +143,18 @@ def test_no_empty_block_keeps_the_ratio_over_all_blocks():
     assert r["n_blocks"] == 4 and r["empty_blocks"] == []
 
 
-def test_ratio_of_a_series_without_any_member_is_refused():
+def test_series_without_any_member_has_zero_areas_and_no_ratio():
+    """A class with no member in any block (e.g. VC:bound in a segment where no VC binds): the
+    areas are the total of no molecule, 0, and stay usable; ρ is 0/0 in every block, so it is
+    undefined: NaN with n_blocks = 0, stated, without a RuntimeWarning and without an error
+    that would stop a loop over all series (review of ucmd-analysis#23, finding 3)."""
     res = raman_spectrum(np.zeros((4000, 3, 3)), DT, T, max_lag_ps=1.0, n_blocks=4)
     assert res["empty_blocks"] == [0, 1, 2, 3]
-    with pytest.raises(ValueError, match="no member"):
-        band(res, 900.0, 1100.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        b = band(res, 900.0, 1100.0)
+    for key in ("I_iso", "I_VH", "I_VV"):
+        assert b[key]["mean"] == 0.0 and b[key]["sem"] == 0.0
+    r = b["depolarization_ratio"]
+    assert r["n_blocks"] == 0 and r["empty_blocks"] == [0, 1, 2, 3]
+    assert np.isnan(r["mean"]) and np.isnan(r["sem"])

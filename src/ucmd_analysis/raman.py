@@ -18,7 +18,8 @@ How α(t) is built from a trajectory (QM derivatives per molecule) is not part o
   bound/free class of `raman_model` without a member in that block; a real molecule has
   Tr α > 0). The series are totals, so its spectrum, zero, is the correct total and stays in
   the block means. Ratios per block (`band`'s depolarization ratio) are 0/0 there: such blocks
-  are left out and listed, never entered as a number (A10 §5, point 4).
+  are left out and listed, never entered as a number (A10 §5, point 4). If every block is
+  empty, ρ is undefined: NaN with `n_blocks` = 0, and the zero areas stay.
 """
 
 from __future__ import annotations
@@ -124,8 +125,10 @@ def band(result: dict, lo_cm: float, hi_cm: float) -> dict:
     By the sum rule of `spectra` the area of an isolated band is its share of C(0). The areas
     are totals and keep every block. ρ is a ratio per block, so the blocks listed in
     `result["empty_blocks"]` (α ≡ 0, no member) are left out of it; `n_blocks` and
-    `empty_blocks` in its entry say which blocks entered. A series without any member has no ρ:
-    ValueError.
+    `empty_blocks` in its entry say which blocks entered. A series without a member in any
+    block keeps its areas, the total of no molecule, 0; its ρ is 0/0 in every block, so it is
+    undefined: NaN, with `n_blocks` = 0 saying why (no warning, no error that would stop a
+    loop over all series).
     """
     nu = result["wavenumber_cm"]
     w = (nu >= lo_cm) & (nu <= hi_cm)
@@ -137,12 +140,13 @@ def band(result: dict, lo_cm: float, hi_cm: float) -> dict:
     out = {k: dict(zip(("mean", "sem"), mean_sem(v), strict=True)) for k, v in areas.items()}
     empty = sorted(result.get("empty_blocks", []))
     keep = [k for k in range(len(areas["I_VV"])) if k not in empty]
-    if not keep:
-        raise ValueError("no depolarization ratio: every block of this series has no member "
-                         "(α ≡ 0)")  # fmt: skip
-    rho = areas["I_VH"][keep] / areas["I_VV"][keep]
+    if keep:
+        rho_mean, rho_sem = mean_sem(areas["I_VH"][keep] / areas["I_VV"][keep])
+    else:  # no member in any block: 0/0 everywhere, ρ undefined
+        rho_mean = rho_sem = float("nan")
     out["depolarization_ratio"] = {
-        **dict(zip(("mean", "sem"), mean_sem(rho), strict=True)),
+        "mean": rho_mean,
+        "sem": rho_sem,
         "n_blocks": len(keep),
         "empty_blocks": empty,
     }
