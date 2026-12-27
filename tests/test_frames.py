@@ -389,6 +389,64 @@ def test_volsp_from_displacements_by_hand_and_kappa_is_unchanged() -> None:
         assert out[f"t_plus_VOLsp_{name}"]["mean"] == pytest.approx(got.t_plus, abs=1e-9)
 
 
+def test_volsp_with_three_solvents_has_the_exact_answer() -> None:
+    """The split is not limited to EC + EMC (the Gruber electrolyte has EC, DMC, EMC and VC). Three
+    solvents, unequal specific volumes, prescribed drifts: VOLsp is (v₊ − v)/(v₊ − v₋) with
+    v = Σ_k c_k ν_k v_k by hand, and differs from Eq. 3 by c₀ν₀ Σ_s (φ_s − w_s) t₊^(s), the
+    general form of RV-4's difference (Σ_s φ_s = Σ_s w_s = 1)."""
+    n = {"Li": N_IONS, "PF6": N_IONS, "EC": 30, "DMC": 35, "EMC": 35}
+    mass = {**MASS, "DMC": 90.078}  # amu; test-only numbers
+    nu = {"EC": 70.0, "DMC": 85.0, "EMC": 100.0}  # cm³/mol; test-only numbers, not a choice of ν
+    v = {"Li": 2.0, "PF6": -1.0, "EC": 0.5, "DMC": -0.3, "EMC": 0.1}  # along x, nm/ps
+    charge = {"Li": 1, "PF6": -1, "EC": 0, "DMC": 0, "EMC": 0}
+    element = {"Li": "Li", "PF6": "P", "EC": "C", "DMC": "C", "EMC": "C"}
+    doc = {
+        "molecule_types": {
+            k: {"formal_charge_e": q, "bonds": [],
+                "atoms": [{"name": "X", "element": element[k], "mass_amu": mass[k],
+                           "charge_e": 0.75 * q}]}
+            for k, q in charge.items()
+        },
+        "components": [{"molecule_type": k, "count": n[k]} for k in n],
+    }  # fmt: skip
+    per_atom = np.repeat([v[k] for k in n], [n[k] for k in n])
+    t = np.arange(400) * DT_PS
+    x = np.zeros((len(t), len(per_atom), 3))
+    x[:, :, 0] = t[:, None] * per_atom
+    traj = Trajectory(system_from_json(doc), np.arange(len(t)), t, x,
+                      np.tile(np.eye(3) * BOX_NM, (len(t), 1, 1)), {})  # fmt: skip
+    out = transport(traj, 300.0, "Li", "PF6", nu_e_cm3_per_mol=NU_E,
+                    solvent_volumes=_volumes(nu))  # fmt: skip
+
+    def hand(ref: float) -> float:
+        return (v["Li"] - ref) / (v["Li"] - v["PF6"])
+
+    solvents = ("EC", "DMC", "EMC")
+    c_e = _c_e()
+    c0nu0 = 1 - c_e * NU_E
+    vol = {s: n[s] * nu[s] for s in solvents}
+    phi = {s: vol[s] / sum(vol.values()) for s in solvents}
+    m = {s: n[s] * mass[s] for s in solvents}
+    w = {s: m[s] / sum(m.values()) for s in solvents}
+    assert max(abs(phi[s] - w[s]) for s in solvents) > 0.02  # unequal specific volumes
+    assert out["t_plus_SOL"]["mean"] == pytest.approx(
+        hand(sum(w[s] * v[s] for s in solvents)), abs=1e-9
+    )  # fmt: skip
+    rv4 = c0nu0 * sum((phi[s] - w[s]) * hand(v[s]) for s in solvents)
+    assert abs(rv4) > 1e-3  # the split matters here
+    for name, conv in ION_VOLUME_CONVENTIONS.items():
+        nu_p = conv.nu_plus_cm3_per_mol
+        v_vol = (c0nu0 * sum(phi[s] * v[s] for s in solvents) + c_e * nu_p * v["Li"]
+                 + c_e * (NU_E - nu_p) * v["PF6"])  # fmt: skip
+        got = out[f"t_plus_VOLsp_{name}"]["mean"]
+        assert got == pytest.approx(hand(v_vol), abs=1e-9)
+        assert got - out[f"t_plus_VOL_{name}"]["mean"] == pytest.approx(rv4, abs=1e-9)
+    meta = out["_meta"]["frames"]
+    for s in solvents:
+        assert meta["volume_fraction_in_solvent"][s] == pytest.approx(phi[s], rel=1e-12)
+        assert meta["mass_fraction_in_solvent"][s] == pytest.approx(w[s], rel=1e-12)
+
+
 def test_solvent_volumes_add_two_keys_and_change_nothing_else() -> None:
     traj = _trajectory()
     kw = {"nu_e_cm3_per_mol": NU_E, "nu_e_err_cm3_per_mol": NU_E_ERR, "keep_blocks": True}

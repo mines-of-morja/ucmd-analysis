@@ -26,10 +26,11 @@ of s within the solvent, the weights are
 
 equal to c_k ν_k when the caller's volumes close (Σ_k c_k ν_k = 1, Euler's theorem for the box);
 otherwise the solvent keeps Eq. 3's share 1 − c_e ν_e and the misfit is reported. By Eq. 1 of the
-note, t₊^VOLsp = c₀ν₀ Σ_s φ_s t₊^(s) + c_e ν₋, so with two solvents it differs from Eq. 3 by
-c₀ν₀ (φ_EC − w_EC)(t₊^EC − t₊^EMC), w the mass fraction (review RV-4); the two agree for equal
-partial specific volumes ν_s/M_s. Which ν_s to use is the author's choice (A1.5 §2.2, note of
-2026-12-24); there are no defaults.
+note, t₊^VOLsp = c₀ν₀ Σ_s φ_s t₊^(s) + c_e ν₋, so it differs from Eq. 3 by
+c₀ν₀ Σ_s (φ_s − w_s) t₊^(s), w the mass fraction; with two solvents that is
+c₀ν₀ (φ_EC − w_EC)(t₊^EC − t₊^EMC) (review RV-4). The two agree for equal partial specific
+volumes ν_s/M_s. Which ν_s to use is the author's choice (A1.5 §2.2, note of 2026-12-24); there
+are no defaults.
 """
 
 from __future__ import annotations
