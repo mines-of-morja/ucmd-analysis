@@ -249,9 +249,12 @@ def stefan_maxwell_green_kubo(traj: Trajectory, temperature_K: float, *,
         dsm = stefan_maxwell_from_onsager(lproj, counts / volume_m3, masses, kt)
         gk.setdefault("constraint_violation", []).append(viol)
         _record(gk, names, lproj, dsm)
-    span = size * dt
+    # exactly the lags of the window mean, as in `onsager_green_kubo`: `slope` truncates start·n
+    # and stop·n, so lo/(n dt) and hi/(n dt) would land up to two frames early
+    first, last = np.flatnonzero(inside)[[0, -1]]
     ein = stefan_maxwell(traj, temperature_K, species=species, merge=merge, n_blocks=n_blocks,
-                         window=FitWindow(lo / span, hi / span), keep_blocks=True)  # fmt: skip
+                         window=FitWindow((first + 0.5) / size, (last + 1.5) / size),
+                         keep_blocks=True)  # fmt: skip
     same = ein["_blocks"]
 
     def stat(values) -> dict[str, float]:

@@ -5,8 +5,10 @@ computes structure (RDFs, coordination, ion association), self-diffusion, and On
 coefficients, giving conductivity and transference numbers, each with an uncertainty. It does
 not depend on the engine that produced the trajectory.
 
-**Status:** A1 core on branch `a1`. Plan and shared spec:
-[UnitcellMD](https://github.com/mines-of-morja/UnitcellMD).
+**Status:** the A1 core (the `a1` branch is merged) and the analyses below are on `main`;
+progress is tracked in UnitcellMD's
+[docs/STATUS.md](https://github.com/mines-of-morja/UnitcellMD/blob/main/docs/STATUS.md). Plan and
+shared spec: [UnitcellMD](https://github.com/mines-of-morja/UnitcellMD).
 
 | Command | What it gives |
 |---|---|

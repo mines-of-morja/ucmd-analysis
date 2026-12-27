@@ -128,6 +128,34 @@ def test_the_integral_is_half_the_slope_of_the_msd() -> None:
     assert np.allclose(i_t[10:lags], half_slope[9 : lags - 1], rtol=0.01)
 
 
+def test_the_einstein_same_window_fit_uses_exactly_the_lags_of_the_green_kubo_window(
+    independent: Trajectory,
+) -> None:
+    """Frame times as an engine stores them carry rounding (the 1 ns run of ucmd-analysis#2 had
+    a frame interval of 0.010000000000012 ps). The Einstein fit over `plateau_ps` must still use
+    the lags the Green–Kubo window mean uses, lo … hi inclusive, not one frame earlier."""
+    n, nb = 6000, 5
+    times = np.arange(n) * DT_PS * (1 + 1.2e-12)
+    traj = Trajectory(independent.system, independent.steps[:n], times,
+                      independent.positions_nm[:n], independent.boxes_nm[:n], {},
+                      velocities_nm_per_ps=independent.velocities_nm_per_ps[:n])  # fmt: skip
+    out = onsager_green_kubo(traj, T_K, "Li", "A", plateau_ps=PLATEAU, max_lag_ps=2.0, n_blocks=nb)
+    li = traj.system.species["Li"]
+    m = traj.system.masses
+    bary = np.einsum("fad,a->fd", traj.positions_nm, m / m.sum())
+    r = traj.positions_nm[:, li.atoms[:, 0], :].sum(axis=1) - li.count * bary
+    size = n // nb
+    lags = np.arange(size) * (times[1] - times[0])
+    inside = (lags >= PLATEAU[0] - 1e-9) & (lags <= PLATEAU[1] + 1e-9)
+    kt_v = c.BOLTZMANN_J_PER_K * T_K * (BOX_NM * c.NM_IN_M) ** 3
+    want = []
+    for k in range(nb):
+        msd = msd_series(r[k * size : (k + 1) * size])
+        s = np.polyfit(lags[inside], msd[inside], 1)[0] * c.NM2_PER_PS_IN_M2_PER_S
+        want.append(s / (6 * kt_v))
+    assert out["einstein_same_window"]["L_pp"]["mean"] == pytest.approx(np.mean(want), rel=1e-9)
+
+
 def test_a_common_drift_changes_nothing() -> None:
     a = onsager_green_kubo(_traj(5), T_K, "Li", "A", plateau_ps=PLATEAU, max_lag_ps=2.0)
     b = onsager_green_kubo(_traj(5, drift=0.7), T_K, "Li", "A",
