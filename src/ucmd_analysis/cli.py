@@ -49,7 +49,7 @@ from .structure import coordination, rdf
 from .thermodynamic_factor import thermodynamic_factor
 from .transport import FitWindow, diffusion, transport
 from .uncertainty import blocks, mean_sem
-from .viscosity import green_kubo, read_tensor, shear_components
+from .viscosity import green_kubo, interval_ps, read_tensor, shear_components
 
 
 def _skip(traj, skip_ps: float):
@@ -307,8 +307,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--nu-e-err-cm3-per-mol needs --nu-e-cm3-per-mol")
     if args.command == "viscosity":
         t, p, volume = read_tensor(args.thermo, args.skip_ps)
-        dt = float(np.median(np.diff(t)))
-        out = green_kubo(shear_components(p), dt, volume, args.temperature_K,
+        out = green_kubo(shear_components(p), interval_ps(t), volume, args.temperature_K,
                          n_blocks=args.blocks, max_lag_ps=args.max_lag_ps)  # fmt: skip
         eta = out["viscosity_Pa_s"]
         out["viscosity_mPa_s"] = {"mean": eta["mean"] * 1e3, "sem": eta["sem"] * 1e3}

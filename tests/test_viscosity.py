@@ -14,7 +14,7 @@ import pytest
 
 from ucmd_analysis import constants as c
 from ucmd_analysis.cli import main
-from ucmd_analysis.viscosity import green_kubo, shear_components
+from ucmd_analysis.viscosity import green_kubo, interval_ps, read_tensor, shear_components
 
 V, T = 27.0, 300.0  # nm³, K
 SIGMA, TAU, DT = 150.0, 0.2, 0.002  # bar, ps, ps
@@ -76,3 +76,50 @@ def test_missing_columns_are_an_error(tmp_path: Path) -> None:
     f.write_text("# step\ttime_ps\tpressure_bar\n0\t0.0\t1.0\n1\t0.002\t1.0\n")
     with pytest.raises(ValueError, match="pressure_tensor"):
         main(["viscosity", str(f), "--temperature-K", "300"])
+
+
+def _table(path: Path, steps: np.ndarray, dt_ps: float = 0.001) -> Path:
+    """A thermo table as the engine writes it: times to 1e-6 ps."""
+    names = ["step", "time_ps", "volume_nm3"]
+    names += [f"pressure_{k}_bar" for k in ("xx", "yy", "zz", "xy", "xz", "yz")]
+    lines = ["# " + "\t".join(names)]
+    lines += [f"{k}\t{k * dt_ps:.6f}\t{V}" + "\t1.0" * 6 for k in steps]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_the_interval_is_exact_for_rounded_times(tmp_path: Path) -> None:
+    """A third of a femtosecond is written as 0.000333 or 0.000334 ps."""
+    t, _, _ = read_tensor(_table(tmp_path / "thermo.tsv", np.arange(3001), 0.001 / 3))
+    assert interval_ps(t) == pytest.approx(0.001 / 3, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("steps", "where"),
+    [
+        ([*range(0, 100, 2), *range(100, 200)], "0.100000 to 0.101000"),  # another `every`
+        ([*range(50), *range(60, 100)], "0.049000 to 0.060000"),  # lost rows
+        ([*range(50), *range(49, 100)], "0.049000 to 0.049000"),  # a repeated row
+    ],
+)
+def test_uneven_rows_are_refused_where_they_start(tmp_path: Path, steps: list, where: str) -> None:
+    """The correlation function counts rows: with an interval that changes, η was wrong without a
+    word (ucmd-analysis#26)."""
+    f = _table(tmp_path / "thermo.tsv", np.array(steps))
+    with pytest.raises(ValueError, match=f"not evenly spaced.*{where}"):
+        main(["viscosity", str(f), "--temperature-K", "300"])
+
+
+def test_the_rows_after_the_change_can_be_used(tmp_path: Path) -> None:
+    f = _table(tmp_path / "thermo.tsv", np.array([*range(0, 100, 2), *range(100, 200)]))
+    t, _, _ = read_tensor(f, skip_ps=0.1)
+    assert interval_ps(t) == pytest.approx(0.001)
+
+
+def test_a_row_that_is_not_finite_is_refused(tmp_path: Path) -> None:
+    f = _table(tmp_path / "thermo.tsv", np.arange(100))
+    lines = f.read_text().splitlines()
+    lines[43] = lines[43].rsplit("\t", 1)[0] + "\tnan"  # line 0 is the header
+    f.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match=r"not finite at t = 0\.042000"):
+        read_tensor(f)
