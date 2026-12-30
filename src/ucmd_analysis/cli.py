@@ -6,6 +6,9 @@
     ucmd-analyze tdf TRAJ.h5 --k-max-per-nm 4 [--form matrix|scalar|coulomb]
     ucmd-analyze stefan-maxwell TRAJ.h5 --temperature-K 298.15 [--skip-ps 500]
     ucmd-analyze diffusion TRAJ.h5 --temperature-K 298.15 [--species water] [--viscosity-mPa-s 0.77]
+    ucmd-analyze viscosity THERMO.tsv --temperature-K 298.15 [--skip-ps 0] [--max-lag-ps 5]
+    ucmd-analyze viscosity T1.tsv T2.tsv T3.tsv --temperature-K 318.15 --method time-decomposition
+        --segment-ps 300 --skip-ps 100 --trajectory 1.h5 --trajectory 2.h5 --trajectory 3.h5
     ucmd-analyze t-com TRAJ.h5 --temperature-K 298.15 [--skip-ps 50]
     ucmd-analyze dt-half TRAJ.h5 [TRAJ.h5 ...] --timestep-fs 1 --temperature-K 298.15
     ucmd-analyze rdf TRAJ.h5 --a Li:Li --b EC:O:1 [--r-max-nm 1.0] [--skip-ps 0]
@@ -52,7 +55,15 @@ from .temperature import delta_t_half, t_com_check, thermostat_targets
 from .thermodynamic_factor import thermodynamic_factor
 from .transport import FitWindow, diffusion, transport
 from .uncertainty import blocks, mean_sem
-from .viscosity import green_kubo, interval_ps, read_tensor, shear_components
+from .viscosity import (
+    ShearRun,
+    TimeDecomposition,
+    green_kubo,
+    interval_ps,
+    read_tensor,
+    shear_components,
+    viscosity_time_decomposition,
+)
 
 
 def _skip(traj, skip_ps: float):
@@ -261,6 +272,33 @@ def _raman(args, ap: argparse.ArgumentParser) -> int:
     return 0
 
 
+def _viscosity_time_decomposition(args, ap: argparse.ArgumentParser) -> int:
+    """`viscosity --method time-decomposition`: V-1's method over several runs, T_com-gated."""
+    if args.segment_ps is None:
+        ap.error("--method time-decomposition needs --segment-ps")
+    if args.max_lag_ps is not None:
+        ap.error("--max-lag-ps is for the block method; the time decomposition integrates to "
+                 f"{TimeDecomposition.max_lag_fraction:g} of a segment")  # fmt: skip
+    if not args.t_com_report_only and len(args.trajectory) != len(args.thermo):
+        ap.error(f"give one --trajectory per thermo table ({len(args.thermo)}, in the same "
+                 "order) for ADR 0020's T_com check, or --t-com-report-only")  # fmt: skip
+    runs = []
+    for path in args.thermo:
+        t, p, volume = read_tensor(path)
+        runs.append(ShearRun(path, t, shear_components(p), volume))
+    checks = {path: t_com_check(traj, args.temperature_K, args.skip_ps)
+              for path, traj in zip(args.thermo, args.trajectory, strict=False)}  # fmt: skip
+    settings = TimeDecomposition(n_boot=args.bootstrap, seed=args.seed)
+    out = viscosity_time_decomposition(runs, args.temperature_K, skip_ps=args.skip_ps,
+                                       segment_ps=args.segment_ps, checks=checks,
+                                       t_com_report_only=args.t_com_report_only,
+                                       settings=settings)  # fmt: skip
+    out.update({"thermo": args.thermo, "trajectories": args.trajectory})
+    json.dump(out, sys.stdout, indent=1)
+    print()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ucmd-analyze", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)  # fmt: skip
@@ -278,11 +316,35 @@ def main(argv: list[str] | None = None) -> int:
     gk = sub.add_parser("onsager-gk", help="Green–Kubo check of L_ij (needs H5MD velocities)")
     td = sub.add_parser("tdf", help="thermodynamic factor from structure factors (A1.7)")
     vi = sub.add_parser("viscosity", help="Green–Kubo shear viscosity from a thermo table (A6)")
-    vi.add_argument("thermo", help="thermo table with the pressure-tensor columns (spec 0.1.1)")
-    vi.add_argument("--temperature-K", type=float, required=True)
-    vi.add_argument("--skip-ps", type=float, default=0.0)
-    vi.add_argument("--max-lag-ps", type=float, default=5.0)
-    vi.add_argument("--blocks", type=int, default=5)
+    vi.add_argument("thermo", nargs="+",
+                    help="thermo table(s) with the pressure-tensor columns (spec 0.1.1); several "
+                         "(one per run) for --method time-decomposition")  # fmt: skip
+    vi.add_argument("--temperature-K", type=float, required=True, help="T0, not the target")
+    vi.add_argument("--skip-ps", type=float, default=0.0,
+                    help="blocks: rows with time_ps ≥ this; time-decomposition: from each "
+                         "table's first row")  # fmt: skip
+    vi.add_argument(
+        "--method",
+        choices=["blocks", "time-decomposition"],
+        default="blocks",
+        help="blocks (A6, the default) or V-1's time decomposition (Zhang 2015)",
+    )
+    vi.add_argument("--max-lag-ps", type=float, default=None, help="blocks: default 5")
+    vi.add_argument("--blocks", type=int, default=5, help="blocks")
+    vi.add_argument("--segment-ps", type=float, help="time-decomposition: segment length")
+    vi.add_argument("--trajectory", action="append", default=[],
+                    help="time-decomposition: one H5MD file with velocities per table, in the "
+                         "same order, for ADR 0020's T_com check; a run that fails it is left "
+                         "out")  # fmt: skip
+    vi.add_argument(
+        "--t-com-report-only",
+        action="store_true",
+        help="time-decomposition: every run enters; the check is only reported",
+    )
+    vi.add_argument("--bootstrap", type=int, default=TimeDecomposition.n_boot,
+                    help="time-decomposition: bootstrap resamples")  # fmt: skip
+    vi.add_argument("--seed", type=int, default=TimeDecomposition.seed,
+                    help="time-decomposition: seed of the bootstrap")  # fmt: skip
     tc = sub.add_parser("t-com", help="ADR 0020's check: molecule-centre temperature")
     tc.add_argument("trajectory", help="H5MD trajectory with velocities")
     tc.add_argument("--temperature-K", type=float, required=True, help="T0, not the target")
@@ -421,13 +483,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "transport":
         if args.nu_e_err_cm3_per_mol is not None and args.nu_e_cm3_per_mol is None:
             ap.error("--nu-e-err-cm3-per-mol needs --nu-e-cm3-per-mol")
+    if args.command == "viscosity" and args.method == "time-decomposition":
+        return _viscosity_time_decomposition(args, ap)
     if args.command == "viscosity":
-        t, p, volume = read_tensor(args.thermo, args.skip_ps)
+        if len(args.thermo) != 1:
+            ap.error("the block method takes one thermo table; several runs need "
+                     "--method time-decomposition")  # fmt: skip
+        if args.segment_ps is not None or args.trajectory or args.t_com_report_only:
+            ap.error("--segment-ps, --trajectory and --t-com-report-only belong to "
+                     "--method time-decomposition")  # fmt: skip
+        t, p, volume = read_tensor(args.thermo[0], args.skip_ps)
+        max_lag = 5.0 if args.max_lag_ps is None else args.max_lag_ps
         out = green_kubo(shear_components(p), interval_ps(t), volume, args.temperature_K,
-                         n_blocks=args.blocks, max_lag_ps=args.max_lag_ps)  # fmt: skip
+                         n_blocks=args.blocks, max_lag_ps=max_lag)  # fmt: skip
         eta = out["viscosity_Pa_s"]
         out["viscosity_mPa_s"] = {"mean": eta["mean"] * 1e3, "sem": eta["sem"] * 1e3}
-        out.update({"thermo": args.thermo, "skip_ps": args.skip_ps})
+        out.update({"thermo": args.thermo[0], "skip_ps": args.skip_ps})
         json.dump(out, sys.stdout, indent=1)
         print()
         return 0

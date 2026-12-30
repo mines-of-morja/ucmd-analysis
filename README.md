@@ -25,6 +25,9 @@ shared spec: [UnitcellMD](https://github.com/mines-of-morja/UnitcellMD).
 | `ucmd-analyze dielectric TRAJ.h5 --temperature-K 298.15` | static ε from the total dipole of the neutral molecules (tin-foil boundaries) |
 | `ucmd-analyze hvap --liquid L.tsv --molecules N --gas G.tsv --temperature-K T` | ΔH_vap = ⟨U_gas⟩ − ⟨U_liq⟩/N + RT from two thermo tables |
 | `ucmd-analyze viscosity THERMO.tsv --temperature-K T` | Green–Kubo shear viscosity from the pressure-tensor columns (spec 0.1.1), block errors and the running integral |
+| `ucmd-analyze viscosity T1.tsv T2.tsv … --temperature-K T --method time-decomposition --segment-ps S --skip-ps S0 --trajectory 1.h5 --trajectory 2.h5 …` | V-1's Green–Kubo viscosity over several runs: the time-decomposition plateau rule of Zhang, Otani & Maginn 2015 with a bootstrap error, the model-free value η̄(t_cut/2), the lower-bound flag; a run whose ADR 0020 T_com check fails, or has none, is left out (`--t-com-report-only` to only report it) |
+| `ucmd-analyze t-com TRAJ.h5 --temperature-K T0` | ADR 0020's check: the molecule-centre temperature from velocities, within max(2 SE, 0.5 K) of T₀ |
+| `ucmd-analyze dt-half TRAJ.h5 … --timestep-fs 1 --temperature-K T0` | ΔT_half from forces and the thermostat targets T₀ − ⅔ΔT_half (on-step) and T₀ + ⅓ΔT_half (half-step); refuses Drude and constrained packages |
 
 Every number carries a block error (`--blocks`, default 5). Contact cutoffs default to the first
 minimum of g(r) and are reported. Atom groups are `MOLECULE:ELEMENT[:BONDS]`, e.g. `EC:O:1` for
