@@ -6,6 +6,8 @@
     ucmd-analyze tdf TRAJ.h5 --k-max-per-nm 4 [--form matrix|scalar|coulomb]
     ucmd-analyze stefan-maxwell TRAJ.h5 --temperature-K 298.15 [--skip-ps 500]
     ucmd-analyze diffusion TRAJ.h5 --temperature-K 298.15 [--species water] [--viscosity-mPa-s 0.77]
+    ucmd-analyze t-com TRAJ.h5 --temperature-K 298.15 [--skip-ps 50]
+    ucmd-analyze dt-half TRAJ.h5 [TRAJ.h5 ...] --timestep-fs 1 --temperature-K 298.15
     ucmd-analyze rdf TRAJ.h5 --a Li:Li --b EC:O:1 [--r-max-nm 1.0] [--skip-ps 0]
     ucmd-analyze density TRAJ.h5 [--skip-ps 0]
     ucmd-analyze clusters TRAJ.h5 --cation Li:Li --anion PF6:P [--r-cut-nm auto]
@@ -46,6 +48,7 @@ from .raman_model import (
 from .salt_diffusion import salt_diffusion_from_transport
 from .stefan_maxwell import stefan_maxwell
 from .structure import coordination, rdf
+from .temperature import delta_t_half, t_com_check, thermostat_targets
 from .thermodynamic_factor import thermodynamic_factor
 from .transport import FitWindow, diffusion, transport
 from .uncertainty import blocks, mean_sem
@@ -280,6 +283,15 @@ def main(argv: list[str] | None = None) -> int:
     vi.add_argument("--skip-ps", type=float, default=0.0)
     vi.add_argument("--max-lag-ps", type=float, default=5.0)
     vi.add_argument("--blocks", type=int, default=5)
+    tc = sub.add_parser("t-com", help="ADR 0020's check: molecule-centre temperature")
+    tc.add_argument("trajectory", help="H5MD trajectory with velocities")
+    tc.add_argument("--temperature-K", type=float, required=True, help="T0, not the target")
+    tc.add_argument("--skip-ps", type=float, default=0.0, help="from the first velocity frame")
+    dh = sub.add_parser("dt-half", help="ADR 0020's ΔT_half from forces, thermostat targets")
+    dh.add_argument("trajectory", nargs="+", help="H5MD trajectories with forces (pooled)")
+    dh.add_argument("--timestep-fs", type=float, required=True)
+    dh.add_argument("--temperature-K", type=float, required=True, help="T0")
+    dh.add_argument("--skip-ps", type=float, default=0.0, help="from the first force frame")
     spc = sub.add_parser("spectra", help="VDOS and IR spectrum from H5MD velocities (A9)")
     spc.add_argument("trajectory")
     spc.add_argument("--temperature-K", type=float, required=True)
@@ -416,6 +428,21 @@ def main(argv: list[str] | None = None) -> int:
         eta = out["viscosity_Pa_s"]
         out["viscosity_mPa_s"] = {"mean": eta["mean"] * 1e3, "sem": eta["sem"] * 1e3}
         out.update({"thermo": args.thermo, "skip_ps": args.skip_ps})
+        json.dump(out, sys.stdout, indent=1)
+        print()
+        return 0
+    if args.command == "t-com":
+        out = t_com_check(args.trajectory, args.temperature_K, args.skip_ps)
+        out.update({"trajectory": args.trajectory, "T0_K": args.temperature_K,
+                    "skip_ps": args.skip_ps})  # fmt: skip
+        json.dump(out, sys.stdout, indent=1)
+        print()
+        return 0
+    if args.command == "dt-half":
+        out = delta_t_half(args.trajectory, args.timestep_fs, args.skip_ps)
+        targets = thermostat_targets(args.temperature_K, out["dT_half_K"])
+        out.update({"trajectories": args.trajectory, "T0_K": args.temperature_K,
+                    "targets": targets})  # fmt: skip
         json.dump(out, sys.stdout, indent=1)
         print()
         return 0
